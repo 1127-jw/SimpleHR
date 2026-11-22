@@ -56,9 +56,26 @@
 
 ## 🏗️ 系统架构
 
+### 架构总览
+
+```mermaid
+flowchart LR
+    FE["🖥️ 前端<br/>候选人 / 职位 / 确认台 / 复核台"] -->|"HTTP"| API["⚡ FastAPI<br/>路由层 → 业务层"]
+    API -->|"建人起图"| WF["🔄 LangGraph 状态机<br/>筛查→评分→闸门→邀请→协商→确认"]
+    WF -->|"读写 / 调用"| INFRA["🗄️ 基础设施<br/>PostgreSQL · Redis · 钉钉 · 邮件 · LLM"]
+    INFRA -.->|"候选人邮件回复"| BOT["🤖 邮件机器人<br/>意图识别"]
+    BOT -.->|"恢复状态图"| WF
+```
+
+**一句话**：前端发起流程 → FastAPI 编排 → LangGraph 状态机推进 → 基础设施落地；候选人的邮件回复经**意图识别**后回到状态机继续。
+
+---
+
+### 详细架构
+
 ```mermaid
 flowchart TD
-    subgraph Client["前端 / 调用方"]
+    subgraph Client["前端"]
         A[Web 前端]
     end
 
@@ -67,6 +84,7 @@ flowchart TD
         R2[职位管理]
         R3[候选人管理]
         R4[邮件投递确认台]
+        R5[意图复核台]
     end
 
     subgraph Service["Service 业务层"]
@@ -74,39 +92,56 @@ flowchart TD
         S2[邀请码 / 邮件]
         S3[钉钉授权]
         S4[投递确认 / 拒绝]
+        S5[意图复核处理]
     end
 
     subgraph Workflow["LangGraph 状态机"]
         W1[screening 硬性筛查] -->|通过| W2[scoring AI评分]
-        W2 -->|达标| W3[email_invite 发邀请]
+        W2 -->|达标| W0[manual_decision 人工闸门]
         W2 -->|不达标| W6[rejected 淘汰]
         W1 -->|不达标| W6
+        W0 -->|approve| W3[email_invite 发邀请]
+        W0 -->|reject| W6
         W3 --> W4[get_candidate_email_reply interrupt]
         W4 -->|回复| W5[check_availability 时间校验]
-        W5 -->|可用| W7[confirm 确认]
+        W5 -->|可用| W5B[recheck_interview_slot 时段复核]
         W5 -->|冲突| W4
         W5 -->|候选人拒绝| W8[refused]
         W5 -->|超轮次| W9[negotiation_expired]
-        W7 --> W10[END]
-        W6 --> W10
-        W8 --> W10
-        W9 --> W10
+        W5B -->|仍空闲| W7[confirm 确认]
+        W5B -->|被占用| W4
+        W7 --> W10[settle 结算]
+        W6 --> W11[archive 归档]
+        W8 --> W11
+        W9 --> W11
+        W10 --> W12[END]
+        W11 --> W12
         W1 -.->|异常| WE[error 错误终结点]
         W2 -.->|异常| WE
         W3 -.->|异常| WE
         W5 -.->|异常| WE
+        W5B -.->|异常| WE
         W7 -.->|异常| WE
-        WE --> W10
+        WE --> W11
     end
 
     subgraph Manual["人工干预"]
         M1[人工通过/重试]
+        M2[人工闸门 approve / reject / archive]
     end
 
     W6 -->|HR 干预| M1
     W9 -->|HR 干预| M1
     WE -->|HR 干预| M1
     M1 -->|Command goto email_invite| W3
+    M2 -.->|决定| W0
+
+    subgraph Intent["邮件机器人 · 意图识别"]
+        I1[IMAP 收信] --> I2[意图分类 LLM]
+        I2 -->|面试回复| I3[恢复状态图]
+        I2 -->|简历投递| I4[落投递确认台]
+        I2 -->|低置信| I5[落意图复核台]
+    end
 
     subgraph Infra["基础设施"]
         DB[(PostgreSQL)]
@@ -120,13 +155,29 @@ flowchart TD
     API --> Service
     Service --> Workflow
     API --> R4
+    API --> R5
     R4 --> S4
+    R5 --> S5
     S4 -->|确认后建人起图| W1
+    S5 -->|确认动作| I3
+    I1 -.->|读信| MAIL
+    I3 -->|Command resume| W4
+    I4 --> R4
     Workflow --> DB
     Workflow --> RD
     Workflow --> DT
     Workflow --> MAIL
     Workflow --> LLM
+```
+
+**关键路径**：
+
+```
+创建候选人 → screening → scoring → 人工闸门 → 发邀请 → 等待回复
+                                                        │
+                          候选人邮件回复 ──▶ 意图识别 ──┤
+                                                        ▼
+                                check_availability → 时段复核 → confirm → settle
 ```
 
 ---

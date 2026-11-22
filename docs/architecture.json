@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "SimpleJob · AI 智能招聘系统架构",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "main-flow",
+        "label": "主流程",
+        "focus": ["fe", "api", "graph", "pg", "redis"],
+        "note": "前端发起 → FastAPI 编排 → 状态机推进 → 数据落地。"
+      },
+      {
+        "id": "mail-loop",
+        "label": "邮件协商回路",
+        "focus": ["mail", "bot", "graph", "llm"],
+        "note": "候选人回信经意图识别后唤醒状态图，继续面试时间协商。"
+      },
+      {
+        "id": "ai-and-dingtalk",
+        "label": "AI 与钉钉",
+        "focus": ["graph", "llm", "dingtalk"],
+        "note": "评分、时间理解由 LLM 完成；日历与日程同步到钉钉。"
+      }
+    ]
+  },
+  "components": [
+    { "id": "fe", "type": "frontend", "label": "Web 前端", "sublabel": "Vue3 + Element Plus", "pos": [40, 300], "size": [140, 64] },
+    { "id": "api", "type": "backend", "label": "FastAPI", "sublabel": "路由层 / 业务层", "pos": [250, 300], "size": [140, 64] },
+    { "id": "graph", "type": "backend", "label": "LangGraph 状态机", "sublabel": "招聘流程编排", "pos": [460, 290], "size": [170, 84], "tag": "核心" },
+    { "id": "bot", "type": "backend", "label": "邮件机器人", "sublabel": "意图识别", "pos": [250, 470], "size": [150, 64] },
+    { "id": "pg", "type": "database", "label": "PostgreSQL", "sublabel": "业务数据 / 检查点", "pos": [720, 200], "size": [140, 60] },
+    { "id": "redis", "type": "database", "label": "Redis", "sublabel": "缓存 / 限流", "pos": [720, 300], "size": [140, 60] },
+    { "id": "dingtalk", "type": "external", "label": "钉钉开放平台", "sublabel": "OAuth / 日历", "pos": [720, 400], "size": [140, 60] },
+    { "id": "mail", "type": "external", "label": "邮件服务器", "sublabel": "IMAP / SMTP", "pos": [720, 500], "size": [140, 60] },
+    { "id": "llm", "type": "external", "label": "LLM 服务", "sublabel": "DeepSeek / Qwen", "pos": [720, 600], "size": [140, 60] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "客户端", "wraps": ["fe"] },
+    { "kind": "region", "label": "服务端", "wraps": ["api", "graph", "bot"] },
+    { "kind": "region", "label": "基础设施", "wraps": ["pg", "redis"] },
+    { "kind": "region", "label": "第三方服务", "wraps": ["dingtalk", "mail", "llm"] }
+  ],
+  "connections": [
+    { "id": "fe-api", "from": "fe", "to": "api", "label": "HTTPS", "variant": "emphasis" },
+    { "id": "api-graph", "from": "api", "to": "graph", "label": "建人起图" },
+    { "id": "graph-pg", "from": "graph", "to": "pg", "label": "状态 / 检查点" },
+    { "id": "graph-redis", "from": "graph", "to": "redis", "label": "限流 / 缓存" },
+    { "id": "graph-dingtalk", "from": "graph", "to": "dingtalk", "label": "日历 / 日程" },
+    { "id": "graph-mail", "from": "graph", "to": "mail", "label": "发邀请 / 确认", "variant": "dashed" },
+    { "id": "graph-llm", "from": "graph", "to": "llm", "label": "评分 / 时间理解" },
+    { "id": "mail-bot", "from": "mail", "to": "bot", "label": "收信", "variant": "dashed", "fromSide": "left", "toSide": "right" },
+    { "id": "bot-graph", "from": "bot", "to": "graph", "label": "意图识别后恢复", "fromSide": "top", "toSide": "bottom" },
+    { "id": "dingtalk-api", "from": "dingtalk", "to": "api", "label": "OAuth 回调", "variant": "dashed", "fromSide": "bottom", "toSide": "right" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "接入层", "items": ["Vue3 前端通过 HTTPS 访问 FastAPI", "JWT 双令牌认证 + 登录限流"] },
+    { "dot": "emerald", "title": "流程编排", "items": ["LangGraph 状态机：筛查→评分→闸门→邀请→协商→确认", "PostgreSQL 检查点支持断点恢复", "Redis 限流与任务状态缓存"] },
+    { "dot": "violet", "title": "AI 与集成", "items": ["LLM 多维度评分与时间意图理解", "钉钉日历同步与日程创建", "邮件机器人意图识别后恢复流程"] }
+  ]
+}

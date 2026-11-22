@@ -464,7 +464,7 @@
 ### 7.2 长连接、断线自愈、并发串行化？
 
 **答题要点**
-- `MailManager` 的轮询由 `app/tasks/mail_poll_loop.py` 的 `MailPollTimer` 驱动，与周期巡检共用 `app/tasks/scheduler.py` 的调度策略，但邮件是**独立开关**：恒为固定间隔 `MAIL_POLL_INTERVAL_SECONDS`（默认 15 秒），既不看 `DEBUG` 也不跟随全局。单轮失败不退出循环，下一轮自动重试。
+- `MailManager` 的轮询由 `app/tasks/mail_poll_loop.py` 的 `MailPollTimer` 驱动：它**已并入 `PeriodicTaskManager`**，复用基类的启动宽限、`run_with_retry` 与连续失败告警（`_on_failure` / `[bg_task_alert]`）。邮件是独立开关：恒为固定间隔 `MAIL_POLL_INTERVAL_SECONDS`（默认 15 秒），既不看 `DEBUG` 也不跟随全局。`MailManager._poll_once` 不吞异常，交给基类重试。
 - `MailBot._ensure_connected()`：发送前检查 `is_connected`，断了自动重连（节点里也常显式判断并 `connect()`）。
 - `bot.py` 里用 `asyncio.Lock` 串行化处理（imap/smtp 客户端内部），`_spawn` 保留后台任务引用防 GC。
 

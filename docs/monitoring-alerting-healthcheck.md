@@ -43,8 +43,51 @@
 | `logs/audit.log`（JSON Lines） | 安全告警与合规审计数据源（登录、简历下载、删除） |
 | `logs/error.log` | 日志告警规则落点（ERROR 突增） |
 | `gunicorn` 单 worker（`gunicorn.conf.py`） | 探针与告警按「单点」设计，后台任务与 API 同进程 |
-| `TimeoutSweepManager` / `MailManager` | 新增心跳指标（§2.5），避免「进程活着但任务死了」的静默故障 |
+| `app/tasks/scheduler.py`（调度策略） | 后台任务健康检查的阈值全部由它推导（§2.5） |
+| `PeriodicTaskManager` / `MailPollTimer` | 心跳 + 重试 + 执行失败告警，避免「进程活着但任务死了」的静默故障（§2.5） |
 | CI `scripts/ci/smoke.py` | 改造为定时合成监控（§9） |
+
+### 0.4 实现状态（截至 2026-11-18）
+
+**已落地**（代码已存在、已测，只需对接监控栈）
+
+| 内容 | 位置 |
+|---|---|
+| 调度策略（按模式算延迟 / 最大间隔，参数按需取值） | `app/tasks/scheduler.py` |
+| 失败重试（指数退避） | `app/tasks/retry.py` |
+| 邮件轮询计时器（**已并入 `PeriodicTaskManager`**） | `app/tasks/mail_poll_loop.py` |
+| 周期任务：启动宽限钩子 + 重试 + `_on_failure`/`[bg_task_alert]` + `_log_name()` | `app/tasks/periodic_task.py` |
+| 调度模式 computed field（`PERIODIC_TASK_MODE` / `MAIL_POLL_MODE`） | `app/core/config.py`（见 §6） |
+| 中断节点修复（`GraphInterrupt` 不再被吞） | `app/workflow/candidate_nodes/check_availability_node.py` |
+
+> **11-18 的调度简化**（与本文早期版本的重要差异）：
+>
+> * 周期巡检不再有 `PERIODIC_TASK_SCHEDULING` 三选一，改由
+>   `Settings.PERIODIC_TASK_MODE`（computed field）按 **`DEBUG`** 推导：
+>   `DEBUG=True` → `dev_interval`（15 秒一轮），`DEBUG=False` → `daily_times`。
+> * 邮件轮询不再有模式开关，**恒为固定间隔** `MAIL_POLL_INTERVAL_SECONDS`
+>   （默认 **15 秒**），不看 `DEBUG`、不跟随全局。
+> * `MailPollTimer` 继承 `PeriodicTaskManager`，**邮件轮询也有连续失败计数与
+>   `[bg_task_alert]`**（此前它丢掉 `run_with_retry` 返回值，失败从不计数）。
+> * 随之删除：`EMAIL_REPLY_SWEEP_INTERVAL_MINUTES`、`MAIL_SUBMISSION_SWEEP_INTERVAL_MINUTES`、
+>   `_interval_setting`、`scheduler.resolve_mode()` / `resolve_following()`。
+
+**待落地**（本文主体，按章节新增/插入即可）
+
+| 内容 | 章节 |
+|---|---|
+| 健康检查三端点 + 容器探针 | §1 |
+| `/metrics` 与全部自定义指标（含 §2.5 心跳/重试埋点） | §2 |
+| Loki + Promtail 采集 | §3 |
+| OpenTelemetry + Tempo | §4 |
+| Prometheus 配置与告警规则 | §5 |
+| Alertmanager 路由与通知模板 | §6 |
+| Grafana 数据源与看板 | §7 |
+| 监控栈编排 | §8 |
+| 合成监控 | §9 |
+
+> 一句话：**后台任务这一层的调度与失败处理已经写完并测过**，
+> 剩下的是把它接入监控栈（指标暴露 + 告警规则 + 看板）。
 
 ---
 
@@ -346,6 +389,15 @@ def heartbeat(job: str, expected_interval_seconds: float, ok: bool = True) -> No
         BG_TASK_LAST_RUN.labels(job=job).set(now)
 
 
+# ==================== 调度模式（防御性） ====================
+# 调度模式由 Settings.PERIODIC_TASK_MODE 按 DEBUG 推导：
+# 生产若误设 DEBUG=True，巡检会从「每日时刻」退化成「每 15 秒一轮」。
+DEBUG_MODE_IN_PRODUCTION = Gauge(
+    "simplejob_debug_mode_in_production",
+    "生产环境是否误开 DEBUG（1=是，后台巡检退化为 15 秒一轮）",
+)
+
+
 # ==================== 日志队列（项目特有） ====================
 LOG_QUEUE_SIZE = Gauge("simplejob_log_queue_size", "日志队列积压条数")
 LOG_LISTENER_ALIVE = Gauge("simplejob_log_listener_alive", "日志监听进程是否存活")
@@ -419,45 +471,79 @@ async def request(service: str, method: str, url: str, **kwargs):
 
 #### 2.5.1 先看清调度模式（关键前提）
 
-调度策略集中在 `app/tasks/scheduler.py`，`PeriodicTaskManager`（周期巡检）与
-`MailPollTimer`（邮件轮询，`app/tasks/mail_poll_loop.py`）共用：
+模式由 `app/core/config.py` 的 **computed field** 给出，`app/tasks/scheduler.py`
+只负责「按模式算时间」：
 
-| 模式 | 行为 | 间隔 |
-|---|---|---|
-| `dev_interval` | `DEBUG=True` 时的固定短间隔 | `PERIODIC_TASK_DEV_INTERVAL_SECONDS`（默认 15 秒） |
-| `daily_times` | `DEBUG=False` 时的每日时刻 | 默认 `08:00,12:00,17:00,24:00`，**最大间隔 8 小时** |
-| `interval` | 仅邮件轮询使用 | `MAIL_POLL_INTERVAL_SECONDS`（默认 15 秒） |
-
-> 调度模式不再做成手动三选一，改由配置层的 computed field 给出：
-> `Settings.PERIODIC_TASK_MODE`（`DEBUG` → `dev_interval`，否则 `daily_times`）
-> 与 `Settings.MAIL_POLL_MODE`（恒为 `interval`）。
+| 任务 | 模式来源 | 生效模式 | 间隔 |
+|---|---|---|---|
+| 周期巡检（`TimeoutSweepManager` / `MailSubmissionSweepManager`） | `Settings.PERIODIC_TASK_MODE`（按 `DEBUG` 推导） | `DEBUG=True` → `dev_interval`；`DEBUG=False` → `daily_times` | 15 秒 / 每日时刻（`08:00,12:00,17:00,24:00`，**最大间隔 8 小时**） |
+| 邮件轮询（`MailPollTimer`） | `Settings.MAIL_POLL_MODE` | **恒为 `interval`**（独立开关，不看 `DEBUG`、不跟随全局） | `MAIL_POLL_INTERVAL_SECONDS`（默认 **15 秒**） |
 
 > ⚠️ **不要用固定静默阈值（如 300 秒）判断存活**：生产环境按每日时刻执行，
 > 最大间隔 8 小时（`24:00 → 次日 08:00`），固定阈值会让「存活」指标几乎恒为 0，
 > 告警变成永久误报。
 >
-> ⚠️ **`_run_once()` 失败会被 `except` 吞掉并继续循环**，所以心跳照常刷新也**查不出任务失败**，
-> 必须同时暴露连续失败次数。
+> ⚠️ **任务失败不等于循环停止**：`PeriodicTaskManager._loop()` 会吞掉
+> `_run_once()` 的异常继续下一轮，所以「心跳照常刷新」**查不出任务失败**，
+> 必须单独暴露连续失败计数（§2.5.3）。
 >
-> ⚠️ **首次执行不要等一整个周期**：循环的第一句等待改用
-> `BACKGROUND_TASK_STARTUP_DELAY_SECONDS`（默认 2 分钟），否则 `daily_times` 模式下
-> 首次巡检要等最长 **8 小时**，这段空窗期反而会误触发 `BgTaskNotRunning`。
+> ⚠️ **首次执行不要等一整个周期**：循环第一句等待是
+> `_startup_delay_seconds()`（`BACKGROUND_TASK_STARTUP_DELAY_SECONDS`，默认 2 分钟），
+> 否则 `daily_times` 下首次巡检要等最长 8 小时，这段空窗期反而会误触发 `BgTaskNotRunning`。
+>
+> ⚠️ **模式由 `DEBUG` 推导的副作用**：生产若被误设 `DEBUG=True`，
+> 巡检会切换成「每 15 秒一轮」——频率暴增 120 倍。需靠 §5.2 的
+> `DebugModeInProduction` 告警兜底。
 
-#### 2.5.2 埋点（阈值由调度配置推导）
+#### 2.5.2 埋点：统一放在基类，不要各任务自己埋
+
+**结论：心跳埋在 `PeriodicTaskManager` 基类里，业务 `_run_once` 只写业务。**
+
+11-18 之后邮件轮询已并入基类（`MailPollTimer(PeriodicTaskManager)`），
+`MailManager._poll_once` 也不再自己吞异常——所以**两类任务走的是同一条通路**：
+
+```text
+PeriodicTaskManager._loop
+  └─ run_with_retry(cls._run_once)      ← 业务动作（不含任何埋点）
+       ├─ 成功 → _on_success()  → heartbeat(job, expected, ok=True)
+       └─ 耗尽 → _on_failure()  → heartbeat(job, expected, ok=False) + 计数/告警
+```
+
+**要新增的埋点（唯一插入点，`app/tasks/periodic_task.py`）**：
+
+```python
+# app/tasks/periodic_task.py
+from app.core.metrics import heartbeat
+
+    @classmethod
+    def _on_success(cls) -> None:
+        heartbeat(cls._log_name(), cls._max_interval_seconds(), ok=True)
+        ...
+
+    @classmethod
+    def _on_failure(cls, exc: Exception) -> None:
+        heartbeat(cls._log_name(), cls._max_interval_seconds(), ok=False)
+        ...
+```
+
+> **为什么放基类**：
+>
+> * 新任务（含未来的邮件轮询）**自动有心跳**，不会因为「忘了埋点」而静默；
+> * `job` 标签统一取 `_log_name()`（形如 `TimeoutSweepManager:邮件回复超时巡检`），
+>   与日志标识一致，排障时能直接对上；
+> * `expected` 统一取 `_max_interval_seconds()`，与 `_next_delay_seconds()` 同源，
+>   不会出现「阈值和实际调度对不上」。
+>
+> **不要再在业务 `_run_once` 里调 `heartbeat()`**——11-18 之前的写法
+> （每个任务各埋一次）已被废弃：邮件侧改成基类驱动后就没有埋点了。
+
+各任务当前**保持纯净**（这是正确状态，不要往里加埋点）：
 
 ```python
 # app/tasks/timeout_tasks.py —— TimeoutSweepManager._run_once
-from app.core.metrics import heartbeat
-
 @classmethod
 async def _run_once(cls) -> None:
-    expected = cls._max_interval_seconds()      # 由 _next_delay_seconds() 推导最大间隔
-    try:
-        swept = await sweep_stale_email_replies()
-    except Exception:
-        heartbeat("email-reply-timeout-sweep", expected, ok=False)
-        raise
-    heartbeat("email-reply-timeout-sweep", expected, ok=True)
+    swept = await sweep_stale_email_replies()
     if swept:
         logger.info("邮件回复超时巡检：已推进 %s 个候选人", swept)
 ```
@@ -466,42 +552,25 @@ async def _run_once(cls) -> None:
 # app/tasks/mail_submission_tasks.py —— MailSubmissionSweepManager._run_once
 @classmethod
 async def _run_once(cls) -> None:
-    expected = cls._max_interval_seconds()
-    try:
-        expired = await expire_stale_submissions()
-    except Exception:
-        heartbeat("mail-submission-sweep", expected, ok=False)
-        raise
-    heartbeat("mail-submission-sweep", expected, ok=True)
+    expired = await expire_stale_submissions()
     if expired:
         logger.info("待确认投递巡检：置为 EXPIRED %s 条", expired)
 ```
 
 ```python
-# utils/emailbot/mail_manager.py —— MailManager._poll_once（只含业务动作）
+# utils/emailbot/mail_manager.py —— MailManager._poll_once（异常上抛，不吞）
 @classmethod
 async def _poll_once(cls) -> None:
+    """异常**不就地吞掉**：由基类的 run_with_retry 负责重试，耗尽后计数并告警。"""
     mgr = cls.get()
-    try:
-        await mgr._bot.poll_once()
-    except Exception:
-        heartbeat("mail-manager", MailPollTimer.max_interval_seconds(), ok=False)
-        logger.exception("poll round crashed, will retry")
-        return
-    heartbeat("mail-manager", MailPollTimer.max_interval_seconds(), ok=True)
+    if mgr._bot is None:
+        raise RuntimeError("MailBot 未初始化")
+    await mgr._bot.poll_once()
 ```
 
-> **计时器已单独抽到 `app/tasks/mail_poll_loop.py`（`MailPollTimer`）**，
-> 与 `PeriodicTaskManager` 共用 `app/tasks/scheduler.py` 的调度策略，
-> 但邮件是**独立开关**：恒为固定间隔 `MAIL_POLL_INTERVAL_SECONDS`（默认 **15 秒**），
-> 既不看 `DEBUG` 也不跟随全局 `PERIODIC_TASK_MODE`。
->
-> `expected` 统一取 `MailPollTimer.max_interval_seconds()`，不要自己算——
-> 邮件是固定 15 秒；周期巡检在 `daily_times` 下是 **8 小时**（`24:00 → 次日 08:00`）。
-
-> `_max_interval_seconds()` 的实现已落地在 `PeriodicTaskManager`：
-> `dev_interval` 模式直接返回配置值；`daily_times` 模式把 `PERIODIC_TASK_DAILY_TIMES`
-> 排序后取相邻间隔的最大值（含首尾跨天），避免生产环境误报。
+> `MailPollTimer`（`app/tasks/mail_poll_loop.py`）继承基类，
+> 模式恒为 `interval`、间隔 `MAIL_POLL_INTERVAL_SECONDS`（默认 **15 秒**），
+> 因此 `expected = 15s`；周期巡检在 `daily_times` 下 `expected = 8 小时`。
 
 #### 2.5.3 失败重试 + 连续失败计数暴露成指标
 
@@ -539,15 +608,19 @@ from app.tasks.retry import run_with_retry
 达到阈值时打一条带固定关键字的 ERROR 日志（供 Loki 日志告警匹配）：
 
 ```text
-[bg_task_alert]邮件回复超时巡检连续 3 次执行失败（每次已重试 3 次，阈值 3），需人工介入；恢复前不再重复告警
+[bg_task_alert]TimeoutSweepManager:邮件回复超时巡检连续 3 次执行失败（每次已重试 3 次，阈值 3），需人工介入；恢复前不再重复告警
 ```
 
-把计数同步成指标：
+> 关键字前缀后的标识来自 `_log_name()`（`类名:任务名`）。
+> **邮件轮询并入基类后同样走这条通路**——`MailPollTimer:邮件轮询` 也会触发
+> `[bg_task_alert]`（11-18 之前它丢掉 `run_with_retry` 返回值，从不计数、从不告警）。
+
+把计数同步成指标（与心跳同一批插入点，见 §2.5.2）：
 
 ```python
 # app/tasks/periodic_task.py —— _on_failure / _on_success 内
 from app.core.metrics import BG_TASK_CONSECUTIVE_FAILURES
-BG_TASK_CONSECUTIVE_FAILURES.labels(job=cls._task_name).set(cls._consecutive_failures)
+BG_TASK_CONSECUTIVE_FAILURES.labels(job=cls._log_name()).set(cls._consecutive_failures)
 ```
 
 #### 2.5.4 日志链路健康（项目特有）
@@ -573,11 +646,18 @@ LOG_LISTENER_ALIVE.set(1 if (_LISTENER_PROCESS and _LISTENER_PROCESS.is_alive())
 | `simplejob_workflow_node_duration_seconds` | Histogram | node | 流程瓶颈 |
 | `simplejob_workflow_node_fail_total` | Counter | node | 节点失败 |
 | `simplejob_external_request_total` / `_duration_seconds` | Counter/Histogram | service, result | OCR/AI/钉钉/邮件 |
-| `simplejob_bg_task_last_run_seconds` / `_expected_interval_seconds` / `_consecutive_failures` | Gauge | job | 巡检/邮件机器人调度健康（见 §2.5） |
+| `simplejob_bg_task_last_run_seconds` | Gauge | job | 最后一次**成功**执行的时间戳（失败不刷新） |
+| `simplejob_bg_task_expected_interval_seconds` | Gauge | job | 期望间隔（由调度配置推导，告警阈值的分母） |
+| `simplejob_bg_task_consecutive_failures` | Gauge | job | 连续**执行**失败次数（重试耗尽才 +1） |
 | `simplejob_log_listener_alive` / `simplejob_log_queue_size` | Gauge | – | 日志链路 |
 | `simplejob_candidate_status_count` | Gauge | status | 业务漏斗 |
 | `pg_up` / `pg_stat_activity_count` | Gauge | – | 数据库 |
 | `redis_up` / `redis_connected_clients` | Gauge | – | 缓存 |
+
+> **`job` 标签的取值**：统一用 `PeriodicTaskManager._log_name()`，
+> 形如 `TimeoutSweepManager:邮件回复超时巡检`、`MailPollTimer:邮件轮询`。
+> 与日志标识一致，排障时可直接对应。告警里按具体任务过滤时用
+> `{job="MailPollTimer:邮件轮询"}` 或正则。
 
 ---
 
@@ -831,6 +911,10 @@ scrape_configs:
 
 ### 5.2 `deploy/prometheus/alerts.yml`（完整规则）
 
+> **⭐ = 阶段一最小告警集**（见 §12.2），先只上这 5 条：
+> `SimpleJobDown`、`SimpleJobReadyFailing`、`PostgresDown`、`RedisDown`、`HighErrorRate5xx`。
+> 其余规则属于阶段二（§12.3）。
+
 ```yaml
 groups:
   # ==================== 服务可用性 ====================
@@ -867,8 +951,8 @@ groups:
 
       - alert: MailBotDead
         expr: |
-          (time() - simplejob_bg_task_last_run_seconds{job="mail-manager"})
-            > simplejob_bg_task_expected_interval_seconds{job="mail-manager"} * 3
+          (time() - simplejob_bg_task_last_run_seconds{job="MailPollTimer:邮件轮询"})
+            > simplejob_bg_task_expected_interval_seconds{job="MailPollTimer:邮件轮询"} * 3
         for: 15m
         labels: { severity: p0 }
         annotations:
@@ -885,11 +969,20 @@ groups:
 
       - alert: BgTaskFailing
         # 「执行失败」= 重试耗尽；阈值 3 = 容忍 2 次执行失败
+        # 邮件轮询（已并入 PeriodicTaskManager）同样会触发
         expr: simplejob_bg_task_consecutive_failures >= 3
         for: 15m
         labels: { severity: p1 }
         annotations:
           summary: "后台任务 {{ $labels.job }} 已连续 3 次执行失败（每次均已重试）"
+
+      # 模式由 DEBUG 推导：生产误设 DEBUG=True 会让巡检变成每 15 秒一轮
+      - alert: DebugModeInProduction
+        expr: simplejob_debug_mode_in_production == 1
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "生产环境 DEBUG=True，后台巡检已切换为 15 秒一轮"
 
 # 日志告警（无需 prometheus-client，Loki Ruler 直接匹配告警关键字）
 #   - alert: BgTaskRetryExhausted
@@ -1220,13 +1313,17 @@ providers:
       "options": { "displayLabels": ["name", "value"], "legend": { "displayMode": "list", "placement": "right" } }
     },
     {
-      "id": 6, "type": "stat", "title": "后台任务存活",
+      "id": 6, "type": "stat", "title": "后台任务健康（存活 / 连续失败）",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "expr": "(time() - simplejob_bg_task_last_run_seconds) > simplejob_bg_task_expected_interval_seconds * 3",
-          "legendFormat": "{{ job }}"
+          "legendFormat": "停摆: {{ job }}"
+        },
+        {
+          "expr": "simplejob_bg_task_consecutive_failures",
+          "legendFormat": "连续失败: {{ job }}"
         }
       ],
       "fieldConfig": {
@@ -1235,8 +1332,8 @@ providers:
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "red", "value": null },
-              { "color": "green", "value": 1 }
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
             ]
           }
         },
@@ -1554,21 +1651,164 @@ spec:
 
 ---
 
-## 12. 落地步骤与验收
+## 12. 分阶段实施方案
 
-### 12.1 分阶段
+整体拆成 **5 个阶段**：阶段一收敛到「最小可用」，上线即有价值；
+后续阶段逐层补完，每个阶段**独立可用、独立验收**。
 
-| 阶段 | 内容 | 产出 | 验收 |
-|---|---|---|---|
-| **P0（1 天）** | 健康检查三端点 + Docker/compose 探针 | `/healthz` `/startupz` `/readyz` | 停 Redis → `/readyz` 返回 503 且不重启容器 |
-| **P1（2 天）** | `/metrics` + 核心业务指标 + 后台任务心跳 | Prometheus 能抓到全部自定义指标 | kill 日志监听进程 → `LogListenerDead` 告警 |
-| **P1（1 天）** | Prometheus + Alertmanager + 4 条 P0/P1 规则 | 钉钉收到告警 | 手工停 PG 能收到 P0 |
-| **P2（2 天）** | Loki + Promtail + Grafana 看板 | 能按 `request_id` 检索、能看到业务漏斗 | 1 分钟内定位一次模拟故障 |
-| **P2（1 天）** | 合成监控（Cron + Pushgateway） | 外部拨测指标 | 断网时收到 `SyntheticProbeFailing` |
-| **P3（2 天）** | OpenTelemetry + Tempo + 日志注入 trace_id | 全链路可下钻 | 一个请求能看到 FastAPI→PG→Redis→外部服务 |
-| **持续** | Runbook / 值班 / 演练 / SLO 复盘 | 运维手册 | 月度演练有记录 |
+### 12.1 阶段总览
 
-### 12.2 验收清单
+```mermaid
+flowchart LR
+    P1["阶段一 最小可用<br/>探针 + RED + 5 条告警"] --> P2["阶段二 指标与告警补全"]
+    P2 --> P3["阶段三 日志与看板"]
+    P3 --> P4["阶段四 链路追踪"]
+    P1 --> P5["阶段五 合成监控与运营闭环"]
+```
+
+| 阶段 | 一句话目标 | 工期 | 依赖 | 主要章节 |
+|---|---|---|---|---|
+| **一** | 自动发现「服务挂了 / 依赖挂了」，1 分钟内到人 | 0.5～1 天 | 无 | §1、§2.1-2.3、§5、§6 |
+| **二** | 指标与告警覆盖业务面，并做降噪 | 1～2 天 | 一 | §2.2、§2.4、§5.2、§6.1 |
+| **三** | 出故障能查日志、能看曲线 | 2 天 | 一 | §3、§7 |
+| **四** | 能定位「卡在哪一环」 | 2 天 | 三 | §4 |
+| **五** | 外部视角兜底 + 运营闭环 | 1～2 天 + 持续 | 一 | §8、§9、§10、§11 |
+
+> **前置说明**：后台任务这一层的调度/重试/告警判据代码**已经写完并测过**
+> （§0.4），阶段一只要把它接入指标暴露即可，不需要再改业务代码。
+
+---
+
+### 12.2 阶段一：最小可用监控（0.5～1 天）
+
+**目标**：服务或依赖挂了，**1 分钟内通知到人**，且容器行为正确（该重启的重启、该摘流量的摘流量）。
+
+**做什么**
+
+| 项 | 章节 | 说明 |
+|---|---|---|
+| 健康检查三端点 | §1.2 / §1.3 / §1.4 | `/healthz` `/startupz` `/readyz`（readyz 带 5s 缓存） |
+| 容器探针 | §1.5 | Dockerfile `HEALTHCHECK` 指 `/healthz`；compose 用 `/readyz` |
+| `/metrics` + HTTP RED | §2.1 / §2.2 / §2.3 | 先只暴露 `http_requests_*` 与后台任务三个指标 |
+| 依赖 exporter | §5.1 / §11 | node / postgres / redis / blackbox |
+| Prometheus | §5.1 | 抓取配置（含 pushgateway） |
+| 告警规则（最小集） | §5.2 中标 ⭐ 的 5 条 | 见下 |
+| Alertmanager + 钉钉 | §6.1 / §6.2 | 只配 P0 通道 + 默认模板 |
+| 后台任务心跳 | §2.5 | 代码已就绪，只补基类埋点 |
+
+**最小告警集（⭐ = 阶段一必须上）**
+
+```yaml
+SimpleJobDown          # up == 0
+SimpleJobReadyFailing  # readyz 探测失败
+PostgresDown           # pg_up == 0
+RedisDown              # redis_up == 0
+HighErrorRate5xx       # 5xx 比例 > 1%
+```
+
+**验收**
+
+- [ ] 停 Redis → `/readyz` 返回 503，**且容器不重启**
+- [ ] 停 PG → 1 分钟内钉钉收到 P0
+- [ ] `/metrics` 能看到 `http_requests_total` 与 `simplejob_bg_task_last_run_seconds`
+- [ ] `docker compose ps` 全部 healthy；杀 app 能自动拉起
+
+**本阶段明确不做**（留给后续）：业务埋点、Loki、Grafana 看板、Tempo、合成监控、Runbook。
+
+> **为什么这样切**：阶段一已经覆盖「服务不可用」这个最高频、最致命的故障面，
+> 且不依赖任何新组件（Prometheus + Alertmanager 是唯一新增）。
+
+---
+
+### 12.3 阶段二：指标与告警补全（1～2 天）
+
+**目标**：从「知道挂了」升级到「知道为什么挂、影响多大」，并把噪声压下去。
+
+**做什么**
+
+| 项 | 章节 |
+|---|---|
+| 业务埋点（登录失败/限流、简历下载、工作流节点、外部调用） | §2.4 |
+| 其余自定义指标（`simplejob_*` 全量） | §2.2 |
+| 其余告警规则（P95、爆破、外部依赖失败率、后台任务失败、日志链路、证书、磁盘） | §5.2 |
+| 抑制 / 静默规则 | §6.1 `inhibit_rules` |
+| Runbook 雏形（先给 P0/P1 写） | §10.2 |
+
+**验收**
+
+- [ ] 5xx 比例 > 1% 触发 P0；P95 > 2s 触发 P1
+- [ ] 5 分钟登录失败 > 50 → 爆破告警触发
+- [ ] **停 PG 只发 1 条根因告警**（抑制生效，不再 5 条齐响）
+- [ ] 后台任务连续 3 次执行失败 → `[bg_task_alert]` 触发（Loki 或指标任选其一）
+- [ ] `daily_times` 模式下不因固定阈值误报（生产验证）
+
+---
+
+### 12.4 阶段三：日志与看板（2 天）
+
+**目标**：出问题能查日志、能看曲线，排障从「猜」变成「看」。
+
+**做什么**
+
+| 项 | 章节 |
+|---|---|
+| Loki + Promtail 采集 | §3.1 |
+| 日志告警（ERROR 突增、关键关键字） | §3.2 |
+| Grafana 数据源（Prometheus / Loki） | §7.1 |
+| 总览看板（RED + 后台任务） | §7.2 |
+
+**验收**
+
+- [ ] 能按 `request_id` 检索到一次请求的全部日志
+- [ ] Grafana 能同时看到 RED、依赖、业务分布、后台任务
+- [ ] 1 分钟内定位一次模拟故障
+- [ ] 杀日志监听进程 → `LogListenerDead` 触发
+
+---
+
+### 12.5 阶段四：链路追踪（2 天）
+
+**目标**：知道「这一次请求卡在哪一环」。
+
+**做什么**
+
+| 项 | 章节 |
+|---|---|
+| OpenTelemetry 初始化 + 四类插桩 | §4.1 / §4.2 |
+| 日志注入 `trace_id` | §4.3 |
+| Grafana Tempo 数据源 + 互跳 | §4.3 / §7.1 |
+
+**验收**
+
+- [ ] 一个请求能看到 FastAPI → PG → Redis → 外部服务
+- [ ] 日志面板能点 `trace_id` 跳到链路
+- [ ] LangGraph 节点耗时可在 Tempo 下钻
+
+---
+
+### 12.6 阶段五：合成监控与运营闭环（1～2 天 + 持续）
+
+**目标**：内部监控之外再加「外部视角」，并把告警变成流程而不是配置。
+
+**做什么**
+
+| 项 | 章节 |
+|---|---|
+| 合成监控（Cron + Pushgateway） | §8 / §9 |
+| 死开关（`MonitoringItselfDown`） | §10.3 |
+| Runbook 全量 + 值班 + 演练 | §10.2 / §10.3 |
+| 前端监控（Sentry / 接口错误率） | §11 |
+
+**验收**
+
+- [ ] 断网 / 停服 → `SyntheticProbeFailing` 触发
+- [ ] 拔掉合成监控 → `MonitoringItselfDown` 触发（死开关有效）
+- [ ] 每条告警有 Runbook；月度演练有记录
+- [ ] 合成探测指标纳入看板
+
+---
+
+### 12.7 全局验收清单
 
 - [ ] `/healthz` 不查依赖、`/readyz` 查依赖且带缓存
 - [ ] `/metrics` 含全部 `simplejob_*` 自定义指标，且**无高基数标签**
@@ -1578,6 +1818,11 @@ spec:
 - [ ] 邮件机器人超过 3 个周期未成功轮询 → `MailBotDead` 触发
 - [ ] 巡检任务停摆 / 连续失败 → `BgTaskNotRunning` / `BgTaskFailing` 触发
 - [ ] `daily_times` 模式下**不会**因固定阈值误报（生产环境验证）
+- [ ] 重试耗尽 3 次后才记为一次「执行失败」，且连续 3 次执行失败才告警（§2.5.3）
+- [ ] 启动 2 分钟后完成首次执行（`BACKGROUND_TASK_STARTUP_DELAY_SECONDS`），不出现长空窗
+- [ ] 心跳埋点在基类（`_on_success`/`_on_failure`），业务 `_run_once` 里没有 `heartbeat()` 调用
+- [ ] 邮件轮询 `expected` 为 15 秒（`MAIL_POLL_INTERVAL_SECONDS`），巡检在 `daily_times` 下为 8 小时
+- [ ] `DEBUG=True` 未泄漏到生产（`DebugModeInProduction` 不触发）
 - [ ] Grafana 能同时看到 RED、依赖、业务分布、后台任务
 - [ ] 合成监控断网/停服可告警
 - [ ] 每条告警有 Runbook，关键字已覆盖
@@ -1596,6 +1841,12 @@ spec:
 | 告警风暴 | 淹没真实故障 | `group_*` + `inhibit_rules` + `for` 收敛 |
 | 外部服务（OCR/AI）限流 | 简历解析积压 | 失败率告警 + 队列/积压指标 + 降级开关 |
 | 证书/域名到期 | 站点不可用 | Blackbox 证书到期告警（<7 天） |
+| **固定阈值判断后台任务存活** | `daily_times` 下最大间隔 8 小时，写死阈值会永久误报 | 阈值一律取 `simplejob_bg_task_expected_interval_seconds`（§2.5） |
+| **重试掩盖真实故障** | 重试 3 次后才记一次失败，瞬时抖动被吸收；但持续故障的感知延迟变长 | 重试次数可配（`BACKGROUND_TASK_RETRY_TIMES`）；同时看 `consecutive_failures` 与错误日志 |
+| **邮件轮询节奏** | 现为固定 15 秒（`MAIL_POLL_INTERVAL_SECONDS`）；调大则候选人回复延迟变长 | 间隔纳入看板；按需调整该配置 |
+| **`DEBUG=True` 泄漏到生产** | 调度模式按 `DEBUG` 推导，误设会让巡检从「每日时刻」变成「每 15 秒一轮」（频率 ×120） | `DebugModeInProduction` 告警（§5.2）；上线检查清单核对 `DEBUG` |
+| **启动宽限期的监控空窗** | 启动后 2 分钟内没有心跳，`BgTaskNotRunning` 可能短时触发 | 告警 `for: 10m` > 启动宽限；或把启动标记纳入状态判断 |
+| **中断节点被 `except Exception` 吞掉** | 状态图从不挂起，恢复接口收不到数据（已修，见 §0.4 / change2026-11-17） | 中断节点保持裸调用；不要加 `@node_error_wrapper` |
 
 ---
 
@@ -1605,8 +1856,9 @@ spec:
 
 ```
 app/routers/health_router.py          # 健康检查
-app/tasks/scheduler.py                # 调度策略（模式/延迟/最大间隔）
-app/tasks/mail_poll_loop.py           # 邮件轮询计时器（替代 APScheduler）
+app/tasks/scheduler.py                # ✅ 已落地：按模式算延迟/最大间隔（参数按需取值）
+app/tasks/retry.py                    # ✅ 已落地：失败重试（指数退避）
+app/tasks/mail_poll_loop.py           # ✅ 已落地：MailPollTimer（已并入 PeriodicTaskManager）
 app/core/metrics.py                   # 指标定义 + 后台任务调度健康
 app/core/tracing.py                   # OpenTelemetry 初始化
 deploy/prometheus/prometheus.yml
@@ -1624,6 +1876,8 @@ deploy/tempo/tempo-config.yml
 docker-compose.monitoring.yml
 scripts/ci/synthetics.py
 docs/runbook/*.md                     # 每条告警一份
+tests/test_scheduler.py               # ✅ 已落地：调度/重试/计时器（30 例）
+tests/test_email_reply_interrupt.py   # ✅ 已落地：中断节点回归（3 例）
 ```
 
 **修改（仅插入，不改逻辑）**
@@ -1639,11 +1893,12 @@ app/routers/user_router.py            # 登录失败计数
 app/workflow/error_handler.py         # 节点失败/耗时
 app/tasks/timeout_tasks.py            # heartbeat("email-reply-timeout-sweep")
 app/tasks/mail_submission_tasks.py    # heartbeat("mail-submission-sweep")
-app/tasks/periodic_task.py            # 复用 scheduler，暴露 _consecutive_failures
-app/core/config.py                    # MAIL_POLL_INTERVAL_SECONDS / PERIODIC_TASK_*
-utils/emailbot/mail_manager.py        # heartbeat("mail-manager") + 启停计时器
+app/tasks/periodic_task.py            # ✅ 已落地：启动宽限钩子 + 重试 + _on_failure/[bg_task_alert] + _log_name()
+app/core/config.py                    # ✅ 已落地：PERIODIC_TASK_MODE/MAIL_POLL_MODE computed field、MAIL_POLL_INTERVAL_SECONDS、BACKGROUND_TASK_*
+utils/emailbot/mail_manager.py        # MailPollTimer.start/close（心跳在基类埋点）
 docker/Dockerfile.backend             # HEALTHCHECK 指向 /healthz
 docker-compose.yml                    # app.healthcheck
+app/workflow/candidate_nodes/check_availability_node.py  # ✅ 已落地：中断节点不再吞 GraphInterrupt
 ```
 
 ## 附录 B：常用排障 PromQL
@@ -1660,12 +1915,13 @@ sum(rate(http_requests_total{status=~"5.."}[5m]))
 topk(10, histogram_quantile(0.95,
   sum(rate(http_request_duration_seconds_bucket[5m])) by (le, route)))
 
-# 后台任务是否停摆（阈值跟调度配置联动）
-(time() - simplejob_bg_task_last_run_seconds)
-  > simplejob_bg_task_expected_interval_seconds * 3
-
-# 后台任务是否在失败
+# 后台任务是否在失败（「执行失败」= 重试耗尽）
 simplejob_bg_task_consecutive_failures
+
+# 后台任务停摆但未失败（循环停了）
+(time() - simplejob_bg_task_last_run_seconds) 
+  > simplejob_bg_task_expected_interval_seconds * 3
+  and simplejob_bg_task_consecutive_failures == 0
 
 # 日志队列趋势
 simplejob_log_queue_size
@@ -1679,4 +1935,17 @@ simplejob_candidate_status_count{status="处理异常"}
 
 # 合成探测可用性
 simplejob_synthetic_probe_success
+```
+
+### 日志告警（Loki / LogQL，无需 prometheus-client）
+
+```logql
+# 后台任务重试耗尽（固定关键字，见 §2.5.3）
+{job="simplejob"} |= "[bg_task_alert]"
+
+# ERROR 突增
+sum(count_over_time({job="simplejob"} |~ "ERROR|Exception" [5m]))
+
+# 按 request_id 串联一次请求
+{job="simplejob"} |= "a3f9c2d8"
 ```
