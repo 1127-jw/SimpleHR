@@ -157,11 +157,13 @@ jobs:
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 
-          # 等待应用就绪（最多 60 秒）；进程提前退出就不用再等了
+          # 等待依赖就绪（最多 60 秒）；进程提前退出就不用再等了
+          # 注意用 /readyz 而不是 /：前者会查 PG + Redis，
+          # 只看 / 会出现「进程活着但依赖没好」，接着冒烟测试全 500。
           ready=0
           for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8000/ > /dev/null; then
-              echo "✅ 应用已就绪（第 ${i} 秒）"
+            if curl -sf http://127.0.0.1:8000/readyz > /dev/null; then
+              echo "✅ 应用已就绪（第 ${i} 秒，依赖可用）"
               ready=1
               break
             fi
