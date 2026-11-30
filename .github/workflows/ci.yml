@@ -150,21 +150,40 @@ jobs:
 
       - name: 启动应用 + 冒烟测试
         run: |
-          .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          set -uo pipefail
+
+          .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+            > /tmp/app.log 2>&1 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 
-          # 等待应用就绪（最多 60 秒）
+          # 等待应用就绪（最多 60 秒）；进程提前退出就不用再等了
+          ready=0
           for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8000/ > /dev/null; then
               echo "✅ 应用已就绪（第 ${i} 秒）"
+              ready=1
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "❌ 应用进程在第 ${i} 秒退出了"
               break
             fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:8000/ > /dev/null || { echo "❌ 应用启动失败"; exit 1; }
 
-          uv run python scripts/ci/smoke.py
+          if [ "$ready" -ne 1 ]; then
+            echo "----- 应用日志 -----"
+            cat /tmp/app.log
+            exit 1
+          fi
+
+          # 冒烟失败时同样把应用日志打出来，便于定位是启动问题还是接口问题
+          if ! uv run python scripts/ci/smoke.py; then
+            echo "----- 冒烟失败，应用日志 -----"
+            cat /tmp/app.log
+            exit 1
+          fi
 
 #  # ==================== CD：部署到服务器 ====================
 #  # 三个检查 Job 全部通过后，SSH 到服务器执行部署脚本。
