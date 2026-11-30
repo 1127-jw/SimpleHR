@@ -1,22 +1,4 @@
 """LangGraph AsyncPostgresSaver 检查点的创建与生命周期管理。
-
-设计说明
---------
-检查点存储是 **进程级单例**：应用启动时建立一次连接池并 ``setup()``，
-整个进程内的所有请求 / 后台任务 / 邮件机器人共用同一实例。
-
-为什么用连接池而不是单连接：
-psycopg 的 ``AsyncConnection`` **不是协程安全的**（同一时刻只能执行一个操作）。
-虽然 ``AsyncPostgresSaver`` 内部用 ``asyncio.Lock`` 串行化了所有 DB 操作
-（见 ``_cursor()`` 中的 ``async with self.lock``），单连接也不会出错，
-但连接池能带来：
-
-* **连接健康检查 / 自动重连**：单连接断开后不会自愈，池会替换坏连接；
-* **并发扩展能力**：若未来 LangGraph 弱化锁，池可支撑真并发；
-* **资源可控**：``min_size`` / ``max_size`` 限制同时占用的连接数。
-
-注意：``AsyncPostgresSaver`` 实例仍然持有 ``asyncio.Lock``，
-所以当前 checkpoint 读写实际仍是串行的；池主要提升的是连接可靠性与可扩展性。
 """
 import asyncio
 
