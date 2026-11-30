@@ -11,14 +11,6 @@
     from app.core.config import settings
 
     print(settings.db_url, settings.default_chunk_size)
-
-设计说明
---------
-* 字段名小写（如 ``db_url``），对应环境变量名自动为大写（``DB_URL``），
-  且大小写不敏感，行为与旧的 ``os.getenv("DB_URL")`` 完全一致。
-* 派生值用 ``@property`` 暴露（``cors_origin_list`` / ``saq_redis_url`` ），避免同一份配置维护两遍。
-* ``TORTOISE_ORM`` 仍以「模块级常量」导出：Aerich 与 SAQ worker 需要一个能用
-  字符串引用的配置对象（``app.core.config.TORTOISE_ORM``）。
 """
 import os
 from pathlib import Path
