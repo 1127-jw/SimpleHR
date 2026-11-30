@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "SimpleJob 监控告警全链路架构",
+    "locale": "zh-CN",
+    "quality_profile": "standard",
+    "viewBox": [
+      1600,
+      820
+    ],
+    "views": [
+      {
+        "id": "three-signals",
+        "label": "一次请求的三条轨迹",
+        "focus": [
+          "app",
+          "deps",
+          "alloy",
+          "prom",
+          "loki",
+          "tempo"
+        ],
+        "note": "同一请求同时产生指标、日志、链路三条数据，走向不同的存储。"
+      },
+      {
+        "id": "alert-path",
+        "label": "告警触达链",
+        "focus": [
+          "prom",
+          "am",
+          "dingtalk"
+        ],
+        "note": "规则命中 → 分组抑制 → 钉钉；静默与恢复也走这条。"
+      },
+      {
+        "id": "observe",
+        "label": "展示与互跳",
+        "focus": [
+          "grafana",
+          "loki",
+          "tempo",
+          "pushgw"
+        ],
+        "note": "Grafana 同时读三个后端，日志里的 trace_id 可跳到 Tempo。"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "label": "应用与依赖"
+    },
+    {
+      "label": "采集层"
+    },
+    {
+      "label": "存储层"
+    },
+    {
+      "label": "告警"
+    },
+    {
+      "label": "触达与展示"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "FastAPI 应用",
+      "stage": 0,
+      "row": 1,
+      "tag": "业务编排"
+    },
+    {
+      "id": "deps",
+      "type": "database",
+      "label": "PostgreSQL · Redis",
+      "stage": 0,
+      "row": 3,
+      "tag": "业务编排"
+    },
+    {
+      "id": "synthetics",
+      "type": "external",
+      "label": "合成监控",
+      "stage": 0,
+      "row": 4,
+      "tag": "监控栈"
+    },
+    {
+      "id": "nodeexp",
+      "type": "cloud",
+      "label": "node-exporter",
+      "stage": 1,
+      "row": 0,
+      "tag": "监控栈"
+    },
+    {
+      "id": "alloy",
+      "type": "cloud",
+      "label": "Grafana Alloy",
+      "stage": 1,
+      "row": 1,
+      "tag": "监控栈"
+    },
+    {
+      "id": "pushgw",
+      "type": "messagebus",
+      "label": "Pushgateway",
+      "stage": 1,
+      "row": 4,
+      "tag": "监控栈"
+    },
+    {
+      "id": "prom",
+      "type": "backend",
+      "label": "Prometheus",
+      "stage": 2,
+      "row": 0,
+      "tag": "监控栈"
+    },
+    {
+      "id": "loki",
+      "type": "database",
+      "label": "Loki",
+      "stage": 2,
+      "row": 1,
+      "tag": "监控栈"
+    },
+    {
+      "id": "tempo",
+      "type": "database",
+      "label": "Tempo",
+      "stage": 2,
+      "row": 2,
+      "tag": "监控栈"
+    },
+    {
+      "id": "am",
+      "type": "security",
+      "label": "Alertmanager",
+      "stage": 3,
+      "row": 0,
+      "tag": "监控栈"
+    },
+    {
+      "id": "dingtalk",
+      "type": "external",
+      "label": "钉钉群",
+      "stage": 4,
+      "row": 0,
+      "tag": "外部"
+    },
+    {
+      "id": "grafana",
+      "type": "frontend",
+      "label": "Grafana",
+      "stage": 4,
+      "row": 2,
+      "tag": "监控栈"
+    }
+  ],
+  "flows": [
+    {
+      "from": "app",
+      "to": "alloy",
+      "label": "日志 + OTLP span",
+      "classification": "全量 / 抽样 10%",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "deps",
+      "to": "alloy",
+      "label": "exporter 抓取",
+      "classification": "PG · Redis",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "alloy",
+      "to": "loki",
+      "label": "写日志流",
+      "classification": "Loki push",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "alloy",
+      "to": "tempo",
+      "label": "导出 trace",
+      "classification": "OTLP/HTTP",
+      "variant": "emphasis",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "alloy",
+      "to": "prom",
+      "label": "remote_write",
+      "classification": "exporter 指标回写",
+      "variant": "dashed",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "nodeexp",
+      "to": "prom",
+      "label": "被抓取",
+      "classification": "scrape",
+      "route": "straight"
+    },
+    {
+      "from": "synthetics",
+      "to": "pushgw",
+      "label": "push 探测指标",
+      "classification": "push",
+      "route": "straight"
+    },
+    {
+      "from": "pushgw",
+      "to": "prom",
+      "label": "被抓取",
+      "classification": "scrape",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "app",
+      "to": "prom",
+      "label": "/metrics 被抓取",
+      "classification": "scrape",
+      "variant": "emphasis",
+      "route": "top-channel"
+    },
+    {
+      "from": "prom",
+      "to": "am",
+      "label": "触发告警",
+      "classification": "24 条规则求值",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "am",
+      "to": "dingtalk",
+      "label": "webhook（加签）",
+      "classification": "分组 / 抑制",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "prom",
+      "to": "grafana",
+      "label": "查询指标",
+      "classification": "PromQL",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "loki",
+      "to": "grafana",
+      "label": "查日志 → 点 trace 跳转",
+      "classification": "LogQL",
+      "route": "vertical-channel"
+    },
+    {
+      "from": "tempo",
+      "to": "grafana",
+      "label": "查链路",
+      "classification": "TraceQL",
+      "route": "vertical-channel"
+    }
+  ],
+  "cards": []
+}

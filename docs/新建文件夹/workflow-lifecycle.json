@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "SimpleJob · 招聘状态机（LangGraph）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      { "id": "main-rail", "label": "主流程", "focus": ["apply", "screen", "score", "gate", "invite"], "note": "从候选人创建到发出面试邀请的主推进。" },
+      { "id": "negotiation", "label": "协商与中断", "focus": ["invite", "reply", "recheck", "settle"], "note": "等待候选人邮件回复，复核时段后确认面试。" },
+      { "id": "outcomes", "label": "终态与归档", "focus": ["gate", "reject", "settle"], "note": "评分不达标 / 超时 / 异常进入淘汰，确认后进入待面试；两者最终都归档。" }
+    ]
+  },
+  "lanes": [
+    { "id": "flow", "label": "主流程" },
+    { "id": "wait", "label": "等待与复核" },
+    { "id": "outcome", "label": "结果与归档", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "intake", "label": "初筛", "fromCol": 0, "toCol": 1 },
+    { "id": "evaluate", "label": "评估", "fromCol": 2, "toCol": 3 },
+    { "id": "invite", "label": "邀约与协商", "fromCol": 4, "toCol": 5 }
+  ],
+  "groups": [],
+  "mainPath": ["apply", "screen", "score", "gate", "invite"],
+  "semanticChecks": {
+    "allowedRoots": ["apply"],
+    "allowedTerminals": ["settle", "reject"]
+  },
+  "nodes": [
+    { "id": "apply", "lane": "flow", "col": 0, "type": "external", "label": "已投递", "sublabel": "候选人创建" },
+    { "id": "screen", "lane": "flow", "col": 1, "type": "backend", "label": "硬性筛查", "sublabel": "工作年限等规则" },
+    { "id": "score", "lane": "flow", "col": 2, "type": "cloud", "label": "AI 评分", "sublabel": "五维度打分" },
+    { "id": "gate", "lane": "flow", "col": 3, "type": "security", "label": "人工闸门", "sublabel": "待人工确认" },
+    { "id": "invite", "lane": "flow", "col": 4, "type": "backend", "label": "发面试邀请", "sublabel": "邮件 + 建议时段" },
+    { "id": "reply", "lane": "wait", "col": 4, "type": "backend", "label": "等待候选人回复", "sublabel": "邮件中断点" },
+    { "id": "recheck", "lane": "wait", "col": 3, "type": "backend", "label": "时段复核", "sublabel": "建日程前再查空闲" },
+    { "id": "settle", "lane": "outcome", "col": 2, "type": "backend", "label": "待面试", "sublabel": "日程 + 记录 + 确认信" },
+    { "id": "reject", "lane": "outcome", "col": 1, "type": "security", "label": "淘汰/超时/异常", "sublabel": "终态", "width": 150 }
+  ],
+  "edges": [
+    { "id": "t-apply-screen", "from": "apply", "to": "screen" },
+    { "id": "t-screen-score", "from": "screen", "to": "score", "label": "通过" },
+    { "id": "t-screen-reject", "from": "screen", "to": "reject", "label": "不达标", "variant": "security" },
+    { "id": "t-score-gate", "from": "score", "to": "gate", "label": "达标" },
+    { "id": "t-score-reject", "from": "score", "to": "reject", "label": "不达标", "variant": "security" },
+    { "id": "t-gate-invite", "from": "gate", "to": "invite", "label": "approve" },
+    { "id": "t-gate-reject", "from": "gate", "to": "reject", "label": "reject", "variant": "security" },
+    { "id": "t-invite-reply", "from": "invite", "to": "reply", "label": "等待回复" },
+    { "id": "t-reply-recheck", "from": "reply", "to": "recheck", "label": "收到回复" },
+    { "id": "t-reply-reject", "from": "reply", "to": "reject", "label": "超时 / 拒绝", "variant": "security" },
+    { "id": "t-recheck-settle", "from": "recheck", "to": "settle", "label": "时段可用" },
+    { "id": "t-recheck-reply", "from": "recheck", "to": "reply", "label": "被占用·重协商", "variant": "dashed" }
+  ],
+  "cards": [
+    { "dot": "amber", "title": "流程要点", "items": ["主流程：已投递 → 硬性筛查 → AI 评分 → 人工闸门 → 发邀请", "邀请发出后挂起，等待候选人邮件回复再恢复；不达标/拒绝/超时 → 淘汰"] }
+  ]
+}

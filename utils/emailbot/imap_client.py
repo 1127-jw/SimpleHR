@@ -26,24 +26,40 @@ logger = logging.getLogger(__name__)
 
 
 class ImapClient:
-    def __init__(self, host: str, port: int = 993, *, ssl: bool = True):
+    # ``wait_for`` 相对 socket 超时的额外余量：覆盖线程池调度延迟。
+    # 提成类属性是为了让测试能把它压到极小，不必真等 6 秒。
+    _CONNECT_GRACE_SECONDS = 5.0
+
+    def __init__(self, host: str, port: int = 993, *, ssl: bool = True, timeout: float = 10.0):
         self._host = host
         self._port = port
         self._ssl = ssl
+        # socket 超时：连接与读写统一生效，防止对端假死时线程永久挂起
+        self._timeout = timeout
         self._conn: Optional[imaplib.IMAP4] = None
         self._lock = asyncio.Lock()          # 串行化所有 IMAP 操作
         self._username: Optional[str] = None  # 保存凭据供重连使用
         self._password: Optional[str] = None
         self._mailbox: Optional[str] = None
 
-    async def connect(self) -> None:
-        def _connect():
-            if self._ssl:
-                return imaplib.IMAP4_SSL(self._host, self._port)
-            return imaplib.IMAP4(self._host, self._port)
+    def _open(self) -> imaplib.IMAP4:
+        """建立原始连接（同步，必须放线程池里跑）。"""
+        if self._ssl:
+            return imaplib.IMAP4_SSL(self._host, self._port, timeout=self._timeout)
+        return imaplib.IMAP4(self._host, self._port, timeout=self._timeout)
 
+    async def _connect_with_timeout(self) -> imaplib.IMAP4:
+        """在线程池里建连，外面再包一层超时兜底。"""
+        return await asyncio.wait_for(
+            asyncio.to_thread(self._open),
+            timeout=self._timeout + self._CONNECT_GRACE_SECONDS,
+        )
+
+    async def connect(self) -> None:
         async with self._lock:
-            self._conn = await asyncio.to_thread(_connect)
+            # to_thread：imaplib 是阻塞库，DNS/TCP/TLS 全程同步；
+            # wait_for：socket timeout 之外的兜底——线程万一线程池卡住也不能拖死 poll。
+            self._conn = await self._connect_with_timeout()
 
     async def login(self, username: str, password: str) -> None:
         async with self._lock:
@@ -128,6 +144,10 @@ class ImapClient:
         """断线自愈：重连 + 重新登录 + 重新选箱（调用方必须已持有锁）。
 
         skip_id=True 时跳过 _send_id，用于 _send_id 本身导致服务器拒绝后续命令的场景。
+
+        ⚠️ 连接创建必须走 ``to_thread`` + ``wait_for``：
+        原实现直接同步 ``imaplib.IMAP4_SSL(...)``，DNS/TCP/TLS 全程阻塞事件循环，
+        且没有超时——对端假死时整个应用卡住，所有请求都无法处理。
         """
         logger.info("IMAP reconnecting (skip_id=%s)...", skip_id)
         if self._conn:
@@ -136,8 +156,9 @@ class ImapClient:
             except Exception:
                 pass
             self._conn = None
-        conn = imaplib.IMAP4_SSL(self._host, self._port) if self._ssl \
-            else imaplib.IMAP4(self._host, self._port)
+
+        # socket 层有 timeout；外面再包一层 wait_for 兜底线程池调度延迟
+        conn = await self._connect_with_timeout()
         self._conn = conn
         if self._username and self._password:
             await asyncio.to_thread(conn.login, self._username, self._password)

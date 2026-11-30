@@ -1,0 +1,71 @@
+# Loki 配置 —— 阶段三（单二进制 / 本地存储）
+#
+# 依据 Loki 官方 loki-local-config.yaml 改写：
+#   https://github.com/grafana/loki/blob/main/cmd/loki/loki-local-config.yaml
+#
+# ⚠️ 部署前请对照所用 Loki 版本的文档核对字段（尤其是 schema v13 / tsdb、
+#    limits_config.allow_structured_metadata）。配置写错会导致 Loki 启动失败，
+#    但不会影响应用本身。
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-04-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+# 结构化元数据（Alloy 会带 pipeline 抽出的标签）在 Loki 3.x 必须显式开启
+limits_config:
+  retention_period: 168h                    # 7 天
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+  allow_structured_metadata: true
+  volume_enabled: true
+
+# 日志告警（Loki Ruler）：规则文件在 deploy/loki/rules/
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /loki/rules
+  rule_path: /tmp/loki/rules-tmp
+  alertmanager_url: http://alertmanager:9093
+  enable_alertmanager_v2: true
+  ring:
+    kvstore:
+      store: inmemory
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+frontend:
+  encoding: protobuf
+
+analytics:
+  reporting_enabled: false

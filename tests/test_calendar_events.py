@@ -1,7 +1,6 @@
 """日程接口测试：取日程的解析/排序，以及未绑定钉钉时的错误映射。"""
 from __future__ import annotations
 
-import sys
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -11,12 +10,8 @@ from fastapi import HTTPException
 import app.service.dingtalk_ser as ds
 from app.core.exceptions import DingTalkServiceError
 
-# app/routers/__init__.py 把包属性 `calendar_router` 覆盖成了 APIRouter 对象，
-# `import ... as` 取到的是路由实例而非模块，因此先触发包导入、再绕过包属性
-# 取真正加载好的模块（同 test_candidate_ownership.py 的写法）。
-from app.routers import calendar_router as _pkg_attr  # noqa: F401  仅确保子模块已导入
-
-cr = sys.modules["app.routers.calendar_router"]
+# 子路由模块：2026-11-23 起包属性不再被别名覆盖，可直接 import ... as
+import app.routers.calendar_router as cr
 
 
 async def test_get_user_calendar_events_parses_and_sorts(monkeypatch):

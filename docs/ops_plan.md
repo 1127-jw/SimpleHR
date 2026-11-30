@@ -453,7 +453,7 @@ async def db_engine():
 # tests/integration/test_pagination.py
 async def test_candidate_list_second_page_is_not_empty(client, seed_candidates):
     """回归：曾经因为仓储已分页、router 又切一次，第 2 页恒为空。"""
-    resp = await client.get("/candidate/list", params={"page": 2, "size": 10})
+    resp = await client.get("/api/candidate/list", params={"page": 2, "size": 10})
     body = resp.json()
 
     assert resp.status_code == 200
@@ -462,7 +462,7 @@ async def test_candidate_list_second_page_is_not_empty(client, seed_candidates):
 
 
 async def test_user_list_total_is_real_count(client, seed_users):
-    resp = await client.get("/user/list", params={"page": 1, "size": 5})
+    resp = await client.get("/api/user/list", params={"page": 1, "size": 5})
     body = resp.json()
 
     assert len(body["items"]) == 5
@@ -472,7 +472,7 @@ async def test_user_list_total_is_real_count(client, seed_users):
 ```python
 # tests/integration/test_permissions.py
 async def test_hr_cannot_see_other_department_candidate(client_as_hr, other_dept_candidate):
-    resp = await client_as_hr.get(f"/candidate/{other_dept_candidate.id}/resume")
+    resp = await client_as_hr.get(f"/api/candidate/{other_dept_candidate.id}/resume")
     assert resp.status_code == 404      # 不暴露「存在但无权」
 ```
 

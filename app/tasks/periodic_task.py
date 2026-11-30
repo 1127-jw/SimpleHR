@@ -21,6 +21,7 @@ from contextlib import suppress
 from typing import Optional
 
 from app.core.config import get_settings
+from app.core.metrics import BG_TASK_CONSECUTIVE_FAILURES, heartbeat
 from app.tasks import scheduler
 from app.tasks.retry import run_with_retry
 
@@ -170,7 +171,9 @@ class PeriodicTaskManager:
 
     @classmethod
     def _on_success(cls) -> None:
-        """本次执行成功（可能中途重试过）：清零计数并解除告警状态。"""
+        """本次执行成功（可能中途重试过）：刷新心跳、清零计数并解除告警状态。"""
+        heartbeat(cls._log_name(), cls._max_interval_seconds(), ok=True)
+        BG_TASK_CONSECUTIVE_FAILURES.labels(job=cls._log_name()).set(0)
         if cls._consecutive_failures:
             logger.info(
                 "%s已恢复（此前连续失败 %s 次）",
@@ -186,7 +189,11 @@ class PeriodicTaskManager:
         阈值 ``PERIODIC_TASK_FAILURE_ALERT_THRESHOLD`` 默认 3，
         即**容忍 2 次执行失败**，第 3 次才告警。
         """
+        heartbeat(cls._log_name(), cls._max_interval_seconds(), ok=False)
         cls._consecutive_failures += 1
+        BG_TASK_CONSECUTIVE_FAILURES.labels(job=cls._log_name()).set(
+            cls._consecutive_failures
+        )
         count = cls._consecutive_failures
         threshold = settings.PERIODIC_TASK_FAILURE_ALERT_THRESHOLD
 

@@ -13,11 +13,13 @@ import uuid
 from datetime import timedelta
 
 from langgraph.types import Command
+from sqlalchemy import select
 
 from app.core.checkpointer import get_checkpointer
 from app.core.config import get_settings
 from app.core.db import AsyncSessionFactory
 from app.core.redis_client import get_redis
+from app.models.candidate import CandidateModel, CandidateStatusEnum
 from app.repository.candidate_history_repo import CandidateStatusHistoryRepo
 from app.repository.resume_repo import CandidateRepo
 from app.service.candidate_status_ser import mark_candidate_error
@@ -62,9 +64,10 @@ async def sweep_stale_email_replies() -> int:
 
     try:
         r = get_redis()
-    except RuntimeError:
-        logger.warning("Redis 未初始化，跳过本轮邮件回复超时巡检")
-        return 0
+    except RuntimeError as e:
+        # ❌ 不要 return 0：那会被基类当成「执行成功」刷新心跳，
+        #    Redis 故障就被监控成健康。抛出去走重试 + 连续失败告警。
+        raise RuntimeError(f"Redis 不可用，无法执行超时巡检: {e}") from e
 
     # 跨 worker 互斥：抢不到锁说明已有实例在跑。
     # 锁值用一次性 token，释放时校验，避免误删别的实例重新获取的锁。
@@ -94,11 +97,46 @@ async def sweep_stale_email_replies() -> int:
 
         candidate_graph = build_candidate_graph(get_checkpointer())
         swept = 0
+        failed = 0
 
         for row in rows:
             # thread_id 按 candidate_id 隔离，不用邮箱——否则会唤醒同邮箱
             # 另一条记录的中断点（实测事故根因）。
             config = {"configurable": {"thread_id": thread_id_of(row.candidate_id)}}
+
+            # 双保险：库里的状态仍为「协商中」才 resume。
+            # HR 可能已通过 PATCH /candidate/{id}/status 旁路改状态——
+            # 那条路径会同步写链并清检查点，但历史数据或并发窗口仍可能
+            # 让本条被扫到。若不校验就 resume，旧图会把 HR 设的状态覆盖掉。
+            async with AsyncSessionFactory() as check_session:
+                status_result = await check_session.execute(
+                    select(CandidateModel.status).where(
+                        CandidateModel.id == row.candidate_id
+                    )
+                )
+                current_status = status_result.scalar_one_or_none()
+            if current_status is None:
+                # 候选人已被删除，链记录成了孤儿——直接跳过，不要写脏链尾
+                logger.warning(
+                    "[timeout_sweep] 候选人已不存在，跳过 | candidate_id=%s",
+                    row.candidate_id,
+                )
+                continue
+
+            if current_status != CandidateStatusEnum.NEGOTIATING:
+                logger.info(
+                    "[timeout_sweep] 状态已被旁路修改，跳过并关闭旧链 | "
+                    "candidate_id=%s | status=%s",
+                    row.candidate_id, current_status,
+                )
+                async with AsyncSessionFactory() as fix_session:
+                    async with fix_session.begin():
+                        await CandidateStatusHistoryRepo(fix_session).mark_archived(
+                            row.candidate_id,
+                            to_status=str(current_status),
+                        )
+                continue
+
             try:
                 # 仅当挂起的是「等待候选人回复」这个中断点时才 resume。
                 # 只看「有没有中断点」是不够的：图里还有其他 interrupt 节点
@@ -129,14 +167,23 @@ async def sweep_stale_email_replies() -> int:
                     row.candidate_id, row.candidate_email,
                 )
             except Exception as e:
+                failed += 1
                 logger.exception(
                     "[timeout_sweep] 推进失败 | candidate_id=%s | email=%s",
                     row.candidate_id, row.candidate_email,
                 )
                 # 后台链路：异常不会经过全局处理器，就地标记为可重试
                 await mark_candidate_error(
-                    row.candidate_id, f"超时推进失败: {e}"
+                    row.candidate_id, f"超时推进失败: {e}", stage="超时巡检"
                 )
+
+        # 全部失败 = 系统性问题（DB / 状态图坏了），抛出让基类记为「执行失败」。
+        # 个别候选人失败已在上面 mark_candidate_error 兜底，不在此列。
+        processed = swept + failed
+        if processed > 0 and failed == processed:
+            raise RuntimeError(
+                f"[timeout_sweep] 本轮 {processed} 个候选人推进全部失败"
+            )
 
         return swept
     finally:

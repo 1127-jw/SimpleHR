@@ -1,7 +1,8 @@
 """安全审计日志。
 
-与业务日志分开：独立的 ``audit`` logger + ``logs/audit.log``（JSON Lines），
-便于对接 SIEM / 审计系统。
+与业务日志分开：独立的 ``audit`` logger + ``logs/audit/audit.log``（JSON Lines），
+单独目录是为了让日志采集侧能用「目录边界」把审计日志和业务日志彻底隔离
+（避免宽 glob 把两类日志都匹配进去）。便于对接 SIEM / 审计系统。
 
 约定：**只记录安全敏感操作**，不要往里写普通业务日志。
 

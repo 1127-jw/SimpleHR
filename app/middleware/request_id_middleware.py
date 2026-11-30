@@ -1,5 +1,5 @@
 """请求 ID 中间件：为每个请求分配 / 透传 request id。"""
-from fastapi import Request
+from fastapi import FastAPI, Request
 
 from app.core.request_context import new_request_id, set_request_id
 
@@ -14,3 +14,7 @@ async def request_id_middleware(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
     return response
+
+def setup_request_id(app: FastAPI) -> None:
+    """注册注入request_id中间件。"""
+    app.middleware("http")(request_id_middleware)

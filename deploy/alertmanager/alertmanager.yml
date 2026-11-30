@@ -1,0 +1,72 @@
+# Alertmanager 配置 —— 阶段一（最小可用）
+#
+# 钉钉走自建转发服务 deploy/dingtalk-webhook/server.py：
+# Alertmanager 只发标准 webhook（/deploy/dingtalk），由它渲染成钉钉机器人
+# payload 并调用钉钉 OpenAPI。
+#
+# ⚠️ 不要在 webhook_configs 里写 message: —— WebhookConfig 没有这个字段
+#    （Alertmanager 用 UnmarshalStrict 解析，写了会启动失败）。
+#    模板由转发服务自己渲染。
+#
+# 如需 P0/P1 分群到不同钉钉群，起两个转发服务实例、各自配 DINGTALK_TOKEN 即可。
+
+global:
+  resolve_timeout: 5m
+
+  # 邮件通道（P2/P3 用；SMTP 密码建议走环境变量）
+  smtp_smarthost: '${SMTP_HOST}:${SMTP_PORT}'
+  smtp_from: '${SMTP_FROM}'
+  smtp_auth_username: '${SMTP_USER}'
+  smtp_auth_password: '${SMTP_PASSWORD}'
+  smtp_require_tls: false
+
+route:
+  receiver: dingtalk
+  group_by: ['alertname', 'severity', 'instance']
+  group_wait: 30s        # 新组攒 30s 再发，合并同时爆发的告警
+  group_interval: 5m     # 同组新增告警最小间隔
+  repeat_interval: 4h    # 未恢复的告警重复提醒间隔
+  routes:
+    - matchers: [ severity = "p0" ]
+      receiver: dingtalk
+      continue: true     # P0 同时进默认组，确保升级链路
+    - matchers: [ severity =~ "p1|p2|p3" ]
+      receiver: dingtalk
+
+receivers:
+  - name: dingtalk
+    webhook_configs:
+      # 只发标准 webhook；渲染与加签都在转发服务里做
+      - url: 'http://dingtalk-webhook:8060/dingtalk'
+        send_resolved: true
+
+  - name: email
+    email_configs:
+      - to: '${ALERT_EMAIL}'
+        send_resolved: true
+
+# 抑制：避免告警风暴（阶段二扩展）
+#
+# 原则：**根因发，症状不发**。equal 里的标签是「必须在同一范围内」的维度。
+inhibit_rules:
+  # 服务整体不可达 → 抑制该实例的应用层与性能类告警
+  - source_matchers: [ alertname = SimpleJobDown ]
+    target_matchers:
+      [ alertname =~ "SimpleJobReadyFailing|HighErrorRate5xx|P95LatencyHigh" ]
+    equal: [ cluster ]
+
+  # PG 挂了 → 抑制依赖它的应用告警（连接饱和是其后果）
+  - source_matchers: [ alertname = PostgresDown ]
+    target_matchers:
+      [ alertname =~ "SimpleJobReadyFailing|HighErrorRate5xx|P95LatencyHigh|PostgresConnSaturation" ]
+    equal: [ cluster ]
+
+  # Redis 挂了 → 抑制限流类告警（限流失效只是 Redis 挂掉的后果）
+  - source_matchers: [ alertname = RedisDown ]
+    target_matchers: [ alertname = "LoginBruteForce" ]
+    equal: [ cluster ]
+
+  # 进程都没了 → 抑制「日志链路」类，避免刷屏
+  - source_matchers: [ alertname = SimpleJobDown ]
+    target_matchers: [ alertname =~ "LogListenerDead|LogQueueBacklog" ]
+    equal: [ cluster ]

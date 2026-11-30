@@ -96,13 +96,23 @@ async def email_invite_node(state: CandidateRecruitmentState) -> dict:
 """
         await send_workflow_email(candidate.email, subject=INVITE_SUBJECT, text=body)
         logger.info("[email_invite] no-slot notice sent | candidate_id=%s", cid)
-        # 无空闲时间同样进入协商等待，记录发送时间供超时巡检使用
+
+        # 无空闲时间同样进入协商等待：既要记发送时间（兜底起点），
+        # 也要写 candidates.status + 状态变更链（超时巡检的主判据）。
+        # 漏掉后者会让这条流程永远扫不到——既不超时也不推进。
         try:
             await _mark_invite_sent(cid)
         except Exception as e:
             logger.error(
                 "[email_invite] mark invite sent failed | candidate_id=%s | error=%s", cid, e
             )
+        try:
+            await _enter_negotiation(cid, candidate, position)
+        except Exception as e:
+            logger.error(
+                "[email_invite] 写入协商状态/链记录失败 | candidate_id=%s | error=%s", cid, e
+            )
+
         return {
             "email_sent": True,
             "email_sent_at": None,

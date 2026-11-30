@@ -58,11 +58,14 @@ LOG_DIR = Path("logs")
 %(lineno)d	行号
 %(threadName)s	线程名
 %(request_id)s	请求 ID（由 request_context 注入，非请求上下文时为 "-"）
+%(trace_id)s	链路 trace_id（未启用追踪时为 "-"）
+%(span_id)s	当前 span_id（同上）
 %(message)s	日志内容
 """
 LOG_FORMAT = (
     "%(asctime)s | %(levelname)-8s | %(name)s:%(funcName)s:%(lineno)d | "
-    "%(threadName)s | req=%(request_id)s | %(message)s"
+    "%(threadName)s | req=%(request_id)s | "
+    "trace=%(trace_id)s span=%(span_id)s | %(message)s"
 )
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -101,11 +104,22 @@ def _install_record_factory() -> None:
 
 
 class _RequestIdFilter(logging.Filter):
-    """兜底：确保记录一定带 ``request_id`` 属性，避免格式化时 KeyError。"""
+    """兜底：确保记录一定带 ``request_id`` / ``trace_id`` / ``span_id``。
+
+    后两个字段供日志与链路互相跳转：
+    日志里的 ``trace_id`` 可以直接粘到 Grafana Tempo 里查整条链。
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if not hasattr(record, "request_id"):
             record.request_id = "-"
+        try:
+            from app.core.tracing import get_trace_ids
+
+            record.trace_id, record.span_id = get_trace_ids()
+        except Exception:  # noqa: BLE001 - 格式化阶段绝不能因链路而失败
+            record.trace_id = getattr(record, "trace_id", "-")
+            record.span_id = getattr(record, "span_id", "-")
         return True
 
 
@@ -193,9 +207,13 @@ def _build_handlers(
     node_file.addFilter(_LoggerNameFilter(NODE_LOGGER_NAME, include=True))
     _business(node_file)
 
-    # ---- 安全审计日志（只写 audit.log，JSON Lines）----
+    # ---- 安全审计日志（只写 audit/audit.log，JSON Lines）----
+    # 单独放子目录：让采集侧能靠「目录边界」把审计日志和业务日志彻底分开，
+    # 避免宽 glob（如 /var/log/simplejob/*.log）把两类日志都匹配进来了。
+    audit_dir = base / "audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
     audit_file = timed_cls(
-        filename=base / "audit.log",
+        filename=audit_dir / "audit.log",
         when="midnight",
         interval=1,
         backupCount=90,
@@ -243,8 +261,7 @@ def logging_listener_main(
                 break
             if record is None:  # 停止哨兵
                 break
-            # 注意：Handler.handle() 本身不做 level 检查（那是 Logger 侧
-            # callHandlers 的职责），这里必须显式判断，否则 INFO 也会写进
+            # 注意：Handler.handle() 本身不做 level 检查，这里必须显式判断，否则 INFO 也会写进
             # error.log。等价于 QueueListener(respect_handler_level=True)。
             for handler in handlers:
                 if record.levelno >= handler.level:
@@ -408,3 +425,44 @@ def stop_logging() -> None:
             return
         _listener.stop()
         _listener = None
+
+
+# ==================== 健康探针（两种模式通用） ====================
+#
+# 给 ``MetricsSampler`` 用：不管跑的是 gunicorn（独立监听进程 + 跨进程队列）
+# 还是 uvicorn / 单进程回退（进程内 QueueListener 线程），都能拿到同一组语义：
+# 「待处理日志条数」与「监听器是否还活着」。
+
+
+def log_queue_size() -> int:
+    """当前待处理的日志条数。
+
+    多进程模式取共享队列，单进程模式取进程内队列；未初始化时返回 0。
+    """
+    q = _SHARED_QUEUE if _SHARED_QUEUE is not None else _LOG_QUEUE
+    try:
+        return q.qsize()
+    except Exception:  # noqa: BLE001 - 采样失败不该影响主流程
+        return 0
+
+
+def log_listener_is_alive() -> bool:
+    """日志监听器是否还在工作。
+
+    * 多进程模式：独立监听**进程**是否存活；
+    * 单进程模式：``QueueListener`` 内部的**线程**是否存活。
+
+    ⚠️ 必须区分两者：只看 ``_LISTENER_PROCESS`` 的话，uvicorn 直连这种
+    最常见的生产形态会永远读到 ``None``，``LogListenerDead`` 就此失效。
+    """
+    if _LISTENER_PROCESS is not None:
+        return _LISTENER_PROCESS.is_alive()
+
+    listener = _listener
+    if listener is None:
+        # 日志系统还没初始化（lifespan 未跑）；视为不健康，由调用方决定怎么处理
+        return False
+
+    # QueueListener 没有公开的存活查询接口，只能看它持有的线程对象
+    thread = getattr(listener, "_thread", None)
+    return bool(thread and thread.is_alive())

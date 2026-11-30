@@ -1,0 +1,20 @@
+# Alertmanager web 配置模板 —— 用于对外暴露时的 Basic Auth / TLS
+#
+# 用法与 deploy/prometheus/web-config.yml.example 相同。
+#   1) 生成 bcrypt 哈希并填入下方
+#   2) 复制为 web-config.yml（已被 .gitignore 忽略）
+#   3) 在 deploy/docker-compose.monitoring.yml 的 alertmanager.command 里追加：
+#        - --web.config.file=/etc/alertmanager/web-config.yml
+#      并把 volumes 里补上：
+#        - ./alertmanager/web-config.yml:/etc/alertmanager/web-config.yml:ro
+#
+# ⚠️ Alertmanager 的 /api/v2/silences 可创建静默规则压制**全部**告警。
+#    裸暴露等于把「关停告警系统」的能力开放给公网。
+
+basic_auth_users:
+  admin: "$2y$10$REPLACE_WITH_BCRYPT_HASH"
+
+# 可选：启用 TLS
+# tls_server_config:
+#   cert_file: /etc/alertmanager/certs/server.crt
+#   key_file: /etc/alertmanager/certs/server.key

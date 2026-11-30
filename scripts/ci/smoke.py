@@ -6,6 +6,9 @@
   2. 已执行 `alembic upgrade head` 与 `init_data.py`；
   3. 应用已在 SMOKE_BASE_URL（默认 http://127.0.0.1:8000）上运行。
 
+业务路由统一带 ``/api`` 前缀（见 ``app/routers/__init__.py::API_PREFIX``），
+脚本里用 ``API_ROOT`` 拼路径；根路径 ``/`` 与探针端点不带前缀，保持原样。
+
 只验证「能不能用」，不校验业务细节；任一接口失败即以非 0 退出。
 """
 from __future__ import annotations
@@ -16,6 +19,7 @@ import sys
 import httpx
 
 BASE_URL = os.environ.get("SMOKE_BASE_URL", "http://127.0.0.1:8000")
+API_ROOT = BASE_URL.rstrip("/") + "/api"
 
 # init_data.py 创建的种子超管账号
 SEED_EMAIL = os.environ.get("SMOKE_SEED_EMAIL", "boss@qq.com")
@@ -32,35 +36,35 @@ def check(name: str, resp: httpx.Response, expect: int = 200) -> None:
 
 
 def main() -> int:
-    with httpx.Client(base_url=BASE_URL, timeout=10.0) as client:
-        # 1) 根路径：应用活着
-        r = client.get("/")
+    with httpx.Client(base_url=API_ROOT, timeout=10.0) as client:
+        # 1) 根路径：应用活着（根路径不带 /api）
+        r = client.get("/", base_url=BASE_URL)
         check("GET /", r)
         if r.json().get("message") != "Hello World":
             raise SystemExit(f"❌ GET / 返回内容不对: {r.text[:200]}")
 
         # 2) 登录：拿到 token（同时验证密码哈希、JWT 签发链路）
         r = client.post("/user/token", json={"email": SEED_EMAIL, "password": SEED_PASSWORD})
-        check("POST /user/token（登录）", r)
+        check("POST /api/user/token（登录）", r)
         token = r.json().get("access_token")
         if not token:
             raise SystemExit(f"❌ 登录未返回 access_token: {r.text[:200]}")
         headers = {"Authorization": f"Bearer {token}"}
 
         # 3) 受保护接口：验证鉴权中间件 + 数据库查询
-        check("GET /user/me", client.get("/user/me", headers=headers))
+        check("GET /api/user/me", client.get("/user/me", headers=headers))
         check(
-            "GET /position/list",
+            "GET /api/position/list",
             client.get("/position/list", headers=headers, params={"page": 1, "size": 10}),
         )
         check(
-            "GET /candidate/list",
+            "GET /api/candidate/list",
             client.get("/candidate/list", headers=headers, params={"page": 1, "size": 10}),
         )
 
         # 4) 近 7 天统计：验证聚合查询（顺带覆盖统计接口的边界修复）
         r = client.get("/candidate/candidate/7d", headers=headers)
-        check("GET /candidate/candidate/7d", r)
+        check("GET /api/candidate/candidate/7d", r)
         days = r.json()
         if not isinstance(days, list) or len(days) != 7:
             raise SystemExit(f"❌ 近7天统计应返回 7 条，实际: {days}")

@@ -277,7 +277,11 @@ async def _resume_candidate_graph(
             "[notify] 恢复图失败 | candidate_id=%s | thread_id=%s | error=%s",
             candidate_schema.id, thread_id, e, exc_info=True,
         )
-        await mark_candidate_error(candidate_schema.id, f"恢复招聘图失败: {e}")
+        await mark_candidate_error(
+            candidate_schema.id,
+            f"恢复招聘图失败: {e}",
+            stage="邮件恢复",
+        )
         return False
 
     return True

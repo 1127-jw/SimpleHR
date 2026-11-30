@@ -11,6 +11,9 @@
 """
 from functools import lru_cache
 
+import asyncio
+import time
+
 from langchain_core.runnables import RunnableWithFallbacks
 from langchain_openai import ChatOpenAI
 
@@ -19,6 +22,9 @@ from app.core.config import get_settings
 BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 PRIMARY_MODEL = "deepseek-v4.1-flash"
 FALLBACK_MODEL = "qwen3.8-max"
+
+# LLM 调用的 service 标签：告警规则按 dashscope 过滤
+LLM_SERVICE = "dashscope"
 
 
 def _chat_model(model: str) -> ChatOpenAI:
@@ -55,7 +61,7 @@ def build_structured_llm(schema) -> RunnableWithFallbacks:
     用法::
 
         llm = build_structured_llm(AgentCandidateScoreSchema)
-        result = await llm.ainvoke(messages)
+        result = await ainvoke_llm(llm, messages)
 
     需要在调用方自行缓存（``with_structured_output`` 每次都会包一层，
     别放在热路径里反复构造）。
@@ -63,3 +69,37 @@ def build_structured_llm(schema) -> RunnableWithFallbacks:
     primary = get_deepseek_llm().with_structured_output(schema)
     fallback = get_qwen_llm().with_structured_output(schema)
     return RunnableWithFallbacks(runnable=primary, fallbacks=[fallback])
+
+
+async def ainvoke_llm(
+    runnable,
+    input_,
+    *,
+    service: str = LLM_SERVICE,
+    timeout: float | None = None,
+    **kwargs,
+):
+    """LLM 调用的统一入口：**埋点** + 可选硬超时。
+
+    为什么需要这个包装：
+        ``ChatOpenAI`` 底层走 openai SDK 自带的 httpx 客户端，
+        不经过 ``app.core.http_client`` 的 ``InstrumentedClient``，
+        所以 LLM 调用在 ``simplejob_external_request_*`` 里完全看不到——
+        告警规则 ``service=~"dashscope"`` 永远算不出失败率。
+
+    超时语义与直接 ``await asyncio.wait_for(runnable.ainvoke(...))`` 一致，
+    只是顺手把指标记上。超时异常照常向上抛，由调用方转成业务错误。
+    """
+    from app.core.http_client import record_external_call
+
+    start = time.perf_counter()
+    try:
+        if timeout is not None:
+            result = await asyncio.wait_for(runnable.ainvoke(input_, **kwargs), timeout)
+        else:
+            result = await runnable.ainvoke(input_, **kwargs)
+    except Exception:
+        record_external_call(service, start, ok=False)
+        raise
+    record_external_call(service, start, ok=True)
+    return result

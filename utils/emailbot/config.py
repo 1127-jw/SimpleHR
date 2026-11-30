@@ -23,6 +23,10 @@ class MailSettings(BaseModel):
     imap_ssl: bool = Field(True)
     # 邮箱目录名。"INBOX" 是收件箱；"已发送"/"垃圾邮件"等在各服务商下是自定义中文名
     imap_mailbox: str = Field("INBOX")
+    # socket 超时（秒），连接与读写统一生效。
+    # imaplib 的阻塞调用跑在线程池里；若对端假死又没超时，
+    # 线程会永久挂起，这轮 poll 再也结束不了。
+    imap_timeout: float = Field(10.0, ge=1.0, le=120.0, description="IMAP socket 超时（秒）")
 
     # ---- SMTP：发件 ----
     # 587 = 邮件"提交端口"：先明文建连，再用 STARTTLS 升级为加密通道，

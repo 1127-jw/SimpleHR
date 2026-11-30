@@ -14,6 +14,7 @@ from app.core.db import get_db
 from app.core.auth import get_current_user, get_hr_or_superuser
 from app.core.config import get_settings
 from app.core.exceptions import StatusFlowError
+from app.core.metrics import RESUME_DOWNLOAD_TOTAL
 from app.models.user import UserModel
 from app.service.candidate_status_ser import resume_manual_decision
 from uuid import uuid4
@@ -29,13 +30,19 @@ from redis.asyncio import Redis
 from app.core.redis_client import get_redis
 from app.schemas.response_schema import ResponseSchema
 from app.repository.resume_repo import CandidateRepo, CandidateAIScoreRepo, ResumeRepo
+from app.repository.candidate_history_repo import CandidateStatusHistoryRepo
 from app.tasks.agent_tasks import run_candidate_agent
 from app.models.candidate import CandidateStatusEnum
 from app.models import InterviewModel
 from app.models.InterviewModel import InterviewResultEnum
 from app.repository.Interview_repo import InterviewRepo
 from utils.ocr_service import PaddleOcr
+from app.core.checkpointer import get_checkpointer
+from app.workflow.candidate_state import thread_id_of
+import logging
+
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/candidate", tags=["candidate"])
@@ -168,8 +175,10 @@ async def download_candidate_resume(
         candidate = await CandidateRepo(session).get_for_user(candidate_id, current_user)
         if candidate is None:
             # 「不存在」与「无权访问」返回同一状态，避免被用来枚举候选人 id
+            RESUME_DOWNLOAD_TOTAL.labels(result="denied").inc()
             raise HTTPException(status_code=404, detail="候选人不存在或无权访问")
         if candidate.resume is None:
+            RESUME_DOWNLOAD_TOTAL.labels(result="missing").inc()
             raise HTTPException(status_code=404, detail="该候选人没有简历")
         file_name = candidate.resume.file_path
 
@@ -180,6 +189,7 @@ async def download_candidate_resume(
         target=f"candidate:{candidate_id}",
         detail=file_name,
     )
+    RESUME_DOWNLOAD_TOTAL.labels(result="ok").inc()
     return _resume_response(path)
 
 
@@ -326,6 +336,37 @@ async def update_candidate_status(
 
         # 更新候选人状态
         await candidate_repo.update_candidate_status(candidate_id=candidate_id, status=status_data.status)
+
+        # 旁路改状态必须同步写链，否则链断在前一状态：
+        # 超时巡检查的是「链上最新 = 面试时间协商中 + next_id IS NULL」，
+        # 链没更新的话这条流程会被误扫到并 resume 旧图，把 HR 刚设的状态
+        # 覆盖掉（实测：拒绝面试 → 被旧图改回「协商超时」）。
+        try:
+            await CandidateStatusHistoryRepo(session).record_change(
+                candidate_id,
+                to_status=status_data.status.value,
+                from_status=str(before_status),
+                candidate_email=candidate.email,
+                position_id=candidate.position_id,
+                position_title=(
+                    candidate.position.title if candidate.position is not None else None
+                ),
+            )
+        except Exception as e:  # noqa: BLE001 - 写链失败不应回滚已生效的状态变更
+            logger.error(
+                "[candidate] 旁路改状态写链失败 | candidate_id=%s | %s -> %s | error=%s",
+                candidate_id, before_status, status_data.status.value, e, exc_info=True,
+            )
+
+    # 清掉可能存在的旧检查点：旁路改状态意味着放弃当前自动流程。
+    # 留着 interrupt 会让超时巡检/邮件机器人误以为流程还在等待回复。
+    try:
+        await get_checkpointer().adelete_thread(thread_id_of(candidate_id))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "[candidate] 清理旧检查点失败（不影响状态变更） | candidate_id=%s | error=%s",
+            candidate_id, e,
+        )
 
     # 状态流转（尤其"人工通过/重试"会重启流程）属于高影响操作，记审计
     audit(

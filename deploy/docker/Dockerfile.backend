@@ -9,6 +9,11 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
+# 健康检查用 curl（基础镜像不带）
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 # 源码
 COPY app ./app
 COPY utils ./utils
@@ -22,4 +27,14 @@ VOLUME ["/app/upload", "/app/attachments", "/app/logs"]
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8000
 
-CMD ["uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 只判 liveness：/healthz 不查依赖，DB 抖动不该让容器被重启
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || exit 1
+
+# 走 gunicorn（见 gunicorn.conf.py）：
+#   * when_ready → bootstrap_logging() 在 fork 之前建好共享队列与独立日志监听进程；
+#     日志链路指标（log_listener_alive / log_queue_size）才有数据。
+#   * 直接跑 uvicorn 会退化成单进程 QueueListener 线程模式。
+# ⚠️ GUNICORN_BIND 必须在 .env 里设成 0.0.0.0:8000（conf 默认是 127.0.0.1，
+#    容器内那样外部连不上）；GUNICORN_WORKERS 保持 1（邮件机器人 IMAP 长连接约束）。
+CMD ["uv", "run", "gunicorn", "app.main:app", "-c", "gunicorn.conf.py"]

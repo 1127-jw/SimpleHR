@@ -1,11 +1,10 @@
-import asyncio
 import logging
 from datetime import datetime, timedelta, time
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableWithFallbacks
 
-from app.agents.llms import build_structured_llm
+from app.agents.llms import ainvoke_llm, build_structured_llm
 from app.agents.prompts import PROPOSED_TIME_SYSTEM_PROMPT
 from app.core.config import get_settings
 from app.core.exceptions import (
@@ -187,9 +186,8 @@ async def _extract_time_from_reply(state: CandidateRecruitmentState, reply: str)
         async with llm_slot("llm:time_parse"):
             # 硬超时：模型侧挂起时不能无限等。ChatOpenAI 这里没有显式设置
             # 请求超时，取 SDK 默认值可能长达数分钟，会拖住整个图。
-            result: ProposedTime = await asyncio.wait_for(
-                llm.ainvoke(messages),
-                timeout=settings.LLM_CALL_TIMEOUT_SECONDS,
+            result: ProposedTime = await ainvoke_llm(
+                llm, messages, timeout=settings.LLM_CALL_TIMEOUT_SECONDS,
             )
     except Exception as e:
         # 基础设施故障（超时/限流/网络/结构化输出失败）**不能**伪装成

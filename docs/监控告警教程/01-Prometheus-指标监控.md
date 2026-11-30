@@ -886,6 +886,13 @@ scrape_configs:
         target_label: instance
       - target_label: __address__
         replacement: blackbox-exporter:9115
+        
+#      - source_labels: [__address__]
+#        target_label: __param_target 把原地址包装成查询参数 
+#      - source_labels: [__param_target]
+#        target_label: instance 把原地址设置为标签
+#      - target_label: __address__
+#        replacement: blackbox-exporter:9115把访问地址替换成黑盒地址？
 ```
 
 > **Blackbox 这段是重定向（relabeling）的经典例子**：把「要探测的地址」塞进 `__param_target`，再把真正的抓取地址改成 blackbox-exporter 本身。
@@ -1243,7 +1250,7 @@ prometheus \
   --storage.tsdb.path=/prometheus \
   --storage.tsdb.retention.time=30d \      # 时间保留（默认 15d）
   --storage.tsdb.retention.size=50GB \     # 大小保留（先到先得）
-  --query.lookback-delta=5m \              # 多久没样本就算「不存在」
+  --query.lookback-delta=1m \              # 多久没样本就算「不存在」
   --query.max-samples=50000000
 ```
 

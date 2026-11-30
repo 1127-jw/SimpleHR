@@ -244,6 +244,28 @@ class Settings(BaseSettings):
         description="后台任务启动后到首次执行的等待秒数（周期巡检与邮件轮询共用）"
     )
 
+    # 指标采样器（日志链路健康 / 候选人状态分布）的固定采样间隔。
+    METRICS_SAMPLE_INTERVAL_SECONDS: int = Field(
+        default=60, ge=5,
+        description="指标采样间隔（秒）：日志队列/监听进程、候选人状态分布"
+    )
+
+    # ---------------- 链路追踪（阶段四） ----------------
+    # 只有 TRACE_ENABLED=True 且配了 endpoint 才真正导出；
+    # 否则只装非记录 provider，日志里的 trace_id 恒为 "-"。
+    TRACE_ENABLED: bool = Field(
+        default=True, description="是否启用 OpenTelemetry 链路导出"
+    )
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = Field(
+        default="", description="OTLP/HTTP 端点（如 http://alloy:4318）"
+    )
+    TRACE_SAMPLE_RATE: float = Field(
+        default=0.1, ge=0.0, le=1.0,
+        description="无上游时的采样率；DEBUG 下强制全量"
+    )
+    SERVICE_NAME: str = Field(default="simplejob-backend", description="链路服务名")
+    SERVICE_VERSION: str = Field(default="unknown", description="服务版本（链路资源属性）")
+
     # 邮件机器人轮询：独立开关，不跟随 DEBUG / 全局调度模式，默认 15 秒一次。
     MAIL_POLL_INTERVAL_SECONDS: int = Field(
         default=15, ge=1, description="邮件机器人轮询间隔（秒）"

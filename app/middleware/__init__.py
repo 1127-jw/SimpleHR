@@ -3,7 +3,7 @@ from fastapi import FastAPI
 
 from app.middleware.cache_control_middleware import setup_no_store
 from app.middleware.cors_middleware import setup_cors
-from app.middleware.request_id_middleware import request_id_middleware
+from app.middleware.request_id_middleware import setup_request_id
 
 
 def setup_middlewares(app: FastAPI) -> None:
@@ -16,4 +16,5 @@ def setup_middlewares(app: FastAPI) -> None:
     """
     setup_cors(app)
     setup_no_store(app)
-    app.middleware("http")(request_id_middleware)
+    setup_request_id(app)
+    # app.middleware("http")(request_id_middleware)

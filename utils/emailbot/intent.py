@@ -8,7 +8,6 @@ L0 确定性预过滤（rules.py，无 LLM）→ L1 身份识别 → L2 意图�
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import re
@@ -18,7 +17,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableWithFallbacks
 from pydantic import BaseModel, Field, field_validator
 
-from app.agents.llms import build_structured_llm
+from app.agents.llms import ainvoke_llm, build_structured_llm
 from app.core.config import get_settings
 from app.models.candidate import CandidateStatusEnum
 from utils.emailbot.models import ParsedEmail
@@ -152,8 +151,9 @@ async def _classify_with_llm(prompt: str) -> MailIntentResult:
     from app.core.limiters import llm_slot
 
     async with llm_slot("llm:intent"):
-        return await asyncio.wait_for(
-            _get_intent_llm().ainvoke(_build_intent_messages(prompt)),
+        return await ainvoke_llm(
+            _get_intent_llm(),
+            _build_intent_messages(prompt),
             timeout=settings.INTENT_LLM_TIMEOUT_SECONDS,
         )
 

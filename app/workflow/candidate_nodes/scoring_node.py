@@ -1,10 +1,9 @@
-import asyncio
 import logging
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableWithFallbacks
 
-from app.agents.llms import build_structured_llm
+from app.agents.llms import ainvoke_llm, build_structured_llm
 from app.agents.prompts import (
     SCORE_FOR_CANDIDATE_SYSTEM_PROMPT,
     SCORE_FOR_CANDIDATE_USER_PROMPT,
@@ -71,9 +70,8 @@ async def scoring_node(state: CandidateRecruitmentState) -> dict:
 
         async with llm_slot("llm:score"):
             # 硬超时：与时间解析节点保持一致，避免模型挂起拖住整张图
-            score_result: AgentCandidateScoreSchema = await asyncio.wait_for(
-                llm.ainvoke(messages),
-                timeout=settings.LLM_CALL_TIMEOUT_SECONDS,
+            score_result: AgentCandidateScoreSchema = await ainvoke_llm(
+                llm, messages, timeout=settings.LLM_CALL_TIMEOUT_SECONDS,
             )
     except Exception as e:
         logger.error("[scoring] LLM call failed | candidate_id=%s | error=%s", cid, e)

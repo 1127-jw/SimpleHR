@@ -100,7 +100,7 @@ def test_audit_log_is_isolated(handlers):
 
     _dispatch(built, _record(AUDIT_LOGGER_NAME, logging.INFO, '{"action":"login.success"}'))
 
-    audit = (tmp / "audit.log").read_text(encoding="utf-8")
+    audit = (tmp / "audit" / "audit.log").read_text(encoding="utf-8")
     workflow = (tmp / "workflow.log").read_text(encoding="utf-8")
 
     assert "login.success" in audit
@@ -171,7 +171,7 @@ def test_audit_call_reaches_audit_log(work_dir):
         for handler in handlers_built:
             handler.close()
 
-    audit_content = (work_dir / "audit.log").read_text(encoding="utf-8")
+    audit_content = (work_dir / "audit" / "audit.log").read_text(encoding="utf-8")
     workflow_content = (work_dir / "workflow.log").read_text(encoding="utf-8")
 
     # 审计内容是否真的落盘
@@ -211,7 +211,7 @@ def test_audit_payload_is_valid_json(work_dir):
         for handler in handlers_built:
             handler.close()
 
-    line = (work_dir / "audit.log").read_text(encoding="utf-8").strip().splitlines()[-1]
+    line = (work_dir / "audit" / "audit.log").read_text(encoding="utf-8").strip().splitlines()[-1]
     payload = json.loads(line)
 
     assert payload["action"] == "resume.download"

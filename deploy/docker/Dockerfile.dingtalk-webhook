@@ -1,0 +1,16 @@
+# 钉钉告警转发服务镜像（阶段一）
+#
+# 单独一个镜像而不是复用后端：它不需要数据库/Redis/邮件等重依赖，
+# 只要 fastapi + httpx + uvicorn，启动快、攻击面小。
+
+FROM python:3.13-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir "fastapi>=0.142" "uvicorn>=0.54" "httpx>=0.28"
+
+COPY deploy/dingtalk-webhook/server.py /app/server.py
+
+EXPOSE 8060
+
+CMD ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8060"]

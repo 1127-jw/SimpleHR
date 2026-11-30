@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time
 
@@ -25,9 +24,8 @@ from app.workflow.candidate_nodes import confirm_node as confirm_mod
 from app.workflow.candidate_nodes import negotiation_expired_node as expired_mod
 from app.workflow.candidate_state import REPLY_TIME_AVAILABLE
 
-router_mod = sys.modules.get("app.routers.candidate_router") or __import__(
-    "app.routers.candidate_router", fromlist=["candidate_router"]
-)
+# 子路由模块：2026-11-23 起包属性不再被别名覆盖，可直接 import ... as
+import app.routers.candidate_router as router_mod
 
 DAY = datetime(2026, 11, 20, tzinfo=BEIJING_TZ)
 

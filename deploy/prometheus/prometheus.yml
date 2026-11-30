@@ -1,0 +1,46 @@
+# Prometheus 配置
+#
+# 覆盖：应用 /metrics + 机器层（node-exporter）+ Pushgateway
+#
+# postgres / redis / blackbox 三个 exporter 已内嵌进 Grafana Alloy，
+# 由 Alloy 抓取后 remote_write 到 /api/v1/write（需 --web.remote-write-receiver）。
+# 这么做的收益：少 3 个容器；代价：Alloy 成为这三个指标的采集单点。
+#
+# 路径约定：本文件由 docker-compose.monitoring.yml 挂到 /etc/prometheus/prometheus.yml
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: simplejob
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # 应用本身（HTTP RED + 后台任务健康）
+  - job_name: simplejob
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          service: simplejob
+          env: production
+
+  # 机器/系统层（node-exporter 保留独立容器：需要宿主机 /proc、网卡视角）
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          service: node
+
+  # 短死任务（合成监控，阶段五启用；先抓不影响）
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]

@@ -1,0 +1,27 @@
+# Prometheus web 配置模板 —— 用于对外暴露时的 Basic Auth / TLS
+#
+# 用法：
+#   1) 生成 bcrypt 密码（任选其一）：
+#        htpasswd -bnBC 10 "" '你的密码' | tr -d ':\n'
+#     或 python：
+#       python -c "import bcrypt;print(bcrypt.hashpw(b'你的密码', bcrypt.gensalt(rounds=10)).decode())"
+#       （或用 apache2-utils / htpasswd，没有的话用容器：
+#         docker run --rm httpd:2-alpine htpasswd -nbB admin '你的密码'）
+#   2) 把生成的哈希填到下面的 basic_auth_users
+#   3) 复制本文件为 web-config.yml（已被 .gitignore 忽略）
+#   4) 在 deploy/docker-compose.monitoring.yml 的 prometheus.command 里追加：
+#        - --web.config.file=/etc/prometheus/web-config.yml
+#      并把 volumes 里补上：
+#        - ./prometheus/web-config.yml:/etc/prometheus/web-config.yml:ro
+#
+# ⚠️ 没有配置认证前，不要把 MONITORING_BIND 设成 0.0.0.0。
+#    监控指标泄露 = 攻击面画像；Alertmanager 裸暴露 = 可一键关停全部告警。
+
+basic_auth_users:
+  # 用户名: bcrypt 哈希（明文密码不要写在这里）
+  admin: "$2y$10$REPLACE_WITH_BCRYPT_HASH"
+
+# 可选：启用 TLS（配合上面 basic_auth 双保险）
+# tls_server_config:
+#   cert_file: /etc/prometheus/certs/server.crt
+#   key_file: /etc/prometheus/certs/server.key

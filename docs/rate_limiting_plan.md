@@ -164,25 +164,25 @@ app = FastAPI()
 init_rate_limit(app)
 
 # 登录接口：每分钟 5 次
-@app.post("/user/token")
+@app.post("/api/user/token")
 @limiter.limit("5/minute")
 async def login(request: Request, data: LoginData):
     ...
 
 # 注册接口：每小时 3 次
-@app.post("/user/register")
+@app.post("/api/user/register")
 @limiter.limit("3/hour")
 async def register(request: Request, data: RegisterData):
     ...
 
 # 通用接口：每秒 10 次
-@app.get("/candidate/list")
+@app.get("/api/candidate/list")
 @limiter.limit("10/second")
 async def get_candidates(request: Request):
     ...
 
 # 严格接口：每分钟 1 次
-@app.post("/candidate/create")
+@app.post("/api/candidate/create")
 @limiter.limit("1/minute")
 async def create_candidate(request: Request):
     ...

@@ -7,20 +7,16 @@
 """
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from app.models.candidate import CandidateStatusEnum
-from app.routers import candidate_router as _router_pkg_attr  # noqa: F401  仅确保子模块已导入
 from app.schemas.candidate_schema import CandidateStatusUpdateSchema
 
-# app/routers/__init__.py 里 `from ...candidate_router import router as candidate_router`
-# 把包属性同名覆盖成了 APIRouter 对象，`import ... as` 取到的会是路由实例而非模块，
-# 因此这里绕过包属性直接取真正加载好的模块。
-router_mod = sys.modules["app.routers.candidate_router"]
+# 子路由模块：2026-11-23 起包属性不再被别名覆盖，可直接 import ... as
+import app.routers.candidate_router as router_mod
 
 CANDIDATE_ID = "cand-001"
 FORBIDDEN_DETAIL = "候选人不存在或无权访问"

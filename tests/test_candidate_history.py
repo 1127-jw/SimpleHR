@@ -326,9 +326,7 @@ async def test_skip_scoring_forbidden_for_non_hr(monkeypatch):
 
     from fastapi import HTTPException
 
-    import importlib
-
-    router_mod = importlib.import_module("app.routers.candidate_router")
+    import app.routers.candidate_router as router_mod
 
     async def _fake_ser(*a, **k):
         return NS(id="c1"), NS(id="p1"), NS(id="u1")
@@ -348,9 +346,7 @@ async def test_skip_scoring_forbidden_for_non_hr(monkeypatch):
 async def test_skip_scoring_allowed_for_hr(monkeypatch):
     from types import SimpleNamespace as NS
 
-    import importlib
-
-    router_mod = importlib.import_module("app.routers.candidate_router")
+    import app.routers.candidate_router as router_mod
 
     monkeypatch.setattr(
         router_mod, "create_candidate_ser",

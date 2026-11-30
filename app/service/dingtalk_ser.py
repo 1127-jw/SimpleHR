@@ -96,6 +96,7 @@ async def refresh_user_access_token(
             "grantType": "refresh_token",
             "refreshToken": refresh_token,
         },
+        service="dingtalk",
     )
     resp.raise_for_status()
     data = resp.json()
@@ -188,6 +189,7 @@ async def get_dingtalk_user(session,state,access_token: str, union_id: str="me")
         headers={
             "x-acs-dingtalk-access-token": access_token,
         },
+        service="dingtalk",
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -209,7 +211,7 @@ async def get_dingtalk_user(session,state,access_token: str, union_id: str="me")
             }
         )
 
-    return f"/user/dingtalk/authorize/success?nick={nick}"
+    return f"/api/user/dingtalk/authorize/success?nick={nick}"
 
 
 #创建日程日期的查询url
@@ -236,7 +238,7 @@ async def get_calendar_list(
     headers = {
         "x-acs-dingtalk-access-token": access_token
     }
-    calendar_resp = await get_http_client().get(url, headers=headers)
+    calendar_resp = await get_http_client().get(url, headers=headers, service="dingtalk")
     calendar_resp.raise_for_status()
     calendar_data = calendar_resp.json() or {}
     # 返回值必须恒为列表：钉钉在「该时间段没有任何日程」时可能不返回 events 字段，
@@ -337,7 +339,9 @@ async def create_calendar(union_id: str, access_token: str, summary: str, start_
             "timeZone": BEIJING_TZ_NAME,
         }
     }
-    calendar_response = await get_http_client().post(url, json=data, headers=headers)
+    calendar_response = await get_http_client().post(
+        url, json=data, headers=headers, service="dingtalk"
+    )
     calendar_response.raise_for_status()
     return calendar_response.json() or {}
 

@@ -13,6 +13,7 @@ from typing import Annotated, Optional, Literal
 
 from app.core.config import get_settings
 from app.core.db import get_db
+from app.core.metrics import TOKEN_REFRESH_FAILED
 from app.repository.user_repo import UserRepo
 from app.models.user import UserModel, UserStatus
 
@@ -137,11 +138,14 @@ async def refresh_access_token(refresh_token: str, r: Redis) -> dict:
     try:
         payload = _decode(refresh_token, REFRESH_SECRET)
     except jwt.ExpiredSignatureError:
+        TOKEN_REFRESH_FAILED.labels(reason="expired").inc()
         raise ValueError("Refresh token expired")
     except jwt.InvalidTokenError:
+        TOKEN_REFRESH_FAILED.labels(reason="invalid").inc()
         raise ValueError("Invalid refresh token")
 
     if payload.get("type") != "refresh":
+        TOKEN_REFRESH_FAILED.labels(reason="wrong_type").inc()
         raise ValueError("Invalid token type")
 
     jti = payload["jti"]
@@ -151,6 +155,7 @@ async def refresh_access_token(refresh_token: str, r: Redis) -> dict:
 
     # 原子消费：只有抢到该 jti 的那一次请求能继续签发新令牌
     if await _consume_refresh_token(r, jti) is None:
+        TOKEN_REFRESH_FAILED.labels(reason="revoked").inc()
         raise ValueError("Refresh token has been revoked")
 
     return await create_tokens(user_id, r)
@@ -170,7 +175,7 @@ async def revoke_refresh_token(refresh_token: str, r: Redis) -> None:
 
 
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/user/token")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/user/token")
 
 async def get_current_user(
         session:Annotated[AsyncSession, Depends(get_db)],

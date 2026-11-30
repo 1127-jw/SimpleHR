@@ -29,6 +29,14 @@ upload/
 attachments/
 mailbot_state.json
 
+# 监控栈的认证配置（含 bcrypt 哈希 / 证书，不入库）
+deploy/prometheus/web-config.yml
+deploy/alertmanager/web-config.yml
+*.htpasswd
+
+# Alloy 采集用的连接串（含 DB 口令，部署时生成）
+deploy/loki/secrets/
+
 # Logs
 logs
 *.log

@@ -26,6 +26,7 @@ from app.schemas.user_schema import UserSH
 from app.core.checkpointer import get_checkpointer
 from app.core.time import db_now
 from app.workflow.candidate_graph import build_candidate_graph
+from app.workflow.candidate_nodes.terminal_records import write_transition
 from app.workflow.candidate_state import (
     MANUAL_DECISION_APPROVE,
     MANUAL_DECISION_ARCHIVE,
@@ -139,24 +140,53 @@ def validate_transition(
 
 # ==================== 人工重试触发 ====================
 
-async def mark_candidate_error(candidate_id: str, error_msg: str) -> None:
-    """将候选人状态标记为 ``PROCESSING_ERROR``，并保存异常信息。
+async def mark_candidate_error(
+    candidate_id: str,
+    error_msg: str,
+    *,
+    stage: str | None = None,
+) -> None:
+    """将候选人标记为 ``PROCESSING_ERROR``，并写入状态变更链。
 
-    供所有「非 HTTP 请求链路」的调用方复用：
-    ``run_candidate_agent`` / ``notify`` / 超时巡检 / 邮件投递。
+    与 ``error_node`` 保持一致：既改 ``candidates.status`` / ``error_message``，
+    也往 ``candidate_status_history`` 追加一条「→ 处理异常」。
+    否则外层捕获的异常会让链断在前一状态，超时巡检查「链上最新 + 协商中」时会误判。
+
+    Args:
+        candidate_id: 候选人 ID。
+        error_msg: 错误信息。
+        stage: 出错阶段（如 ``状态图`` / ``邮件恢复`` / ``超时巡检``），
+            会被格式化为 ``[阶段] 错误信息``，与 ``error_node`` 统一。
+
     即使状态更新本身失败也只做 ``critical`` 日志，绝不向上抛。
     """
+    message = f"[{stage}] {error_msg}" if stage else error_msg
     try:
         async with AsyncSessionFactory() as session:
             async with session.begin():
                 repo = CandidateRepo(session)
+                candidate = await repo.get_by_id(candidate_id)
+                if candidate is None:
+                    logger.critical(
+                        "[mark_error] 候选人 %s 不存在，无法标记处理异常", candidate_id
+                    )
+                    return
+
+                old_status = str(candidate.status)
+                position = candidate.position  # get_by_id 已 eager load
+
                 await repo.update_candidate_status(
                     candidate_id=candidate_id,
                     status=CandidateStatusEnum.PROCESSING_ERROR,
                 )
                 await repo.update_error_message(
                     candidate_id=candidate_id,
-                    error_message=error_msg,
+                    error_message=message,
+                )
+                await write_transition(
+                    session, candidate, position,
+                    CandidateStatusEnum.PROCESSING_ERROR,
+                    from_status=old_status,
                 )
         logger.info("[mark_error] 候选人 %s 已标记为处理异常", candidate_id)
     except Exception as e:  # noqa: BLE001 - 兜底清理失败不能阻断调用方
@@ -220,42 +250,56 @@ async def trigger_manual_retry(candidate_id: str) -> None:
             )
 
     # 3. 保留旧检查点，直接跳转到 email_invite 节点
-    candidate_graph = build_candidate_graph(get_checkpointer())
-
+    #
+    # ⚠️ 必须就地兜底：第 2 步已经开了新链（to_status=面试时间协商中），
+    # 如果这里失败又向上抛，BackgroundTasks 会吞掉异常 →
+    # 「链说在协商、图没起来」，流程永久卡住且无人知晓。
     from app.core.limiters import task_slot
 
-    # 与启动流程 / 候选人回复共用 "recruit" 名额
-    async with task_slot("recruit", settings.RECRUIT_TASK_MAX_CONCURRENCY):
-        await candidate_graph.ainvoke(
-            Command(
-                goto="email_invite",
-                update={
-                    # 更新候选人/职位/面试官信息（防止检查点中的旧数据）
-                    "candidate": candidate_schema,
-                    "position": position_schema,
-                    "interviewer": interviewer_schema,
-                    # 清理错误状态
-                    "error_occurred": False,
-                    "error_message": None,
-                    "error_stage": None,
-                    # 重置协商状态
-                    "negotiation_round": 0,
-                    "candidate_email_reply": None,
-                    "proposed_interview_time": None,
-                    "email_sent": False,
-                    "email_sent_at": None,
-                    # 设置新阶段
-                    "current_stage": "email_invite",
-                    # skip_scoring 必须为真。实测 ``goto="email_invite"`` 在这条路径上
-                    # **仍会先经过 screening / scoring 节点**（日志里能看到 route_screening）：
-                    # 不跳过的后果有两个——重复插入 AI 评分（撞
-                    # ix_candidate_ai_scores_candidate_id），以及 scoring 走正常分支后
-                    # 再次发邀请 / 再进一次人工闸门。
-                    "skip_scoring": True,
-                },
-            ),
-            config={"configurable": {"thread_id": thread_id_of(candidate_id)}},
+    try:
+        candidate_graph = build_candidate_graph(get_checkpointer())
+
+        # 与启动流程 / 候选人回复共用 "recruit" 名额
+        async with task_slot("recruit", settings.RECRUIT_TASK_MAX_CONCURRENCY):
+            await candidate_graph.ainvoke(
+                Command(
+                    goto="email_invite",
+                    update={
+                        # 更新候选人/职位/面试官信息（防止检查点中的旧数据）
+                        "candidate": candidate_schema,
+                        "position": position_schema,
+                        "interviewer": interviewer_schema,
+                        # 清理错误状态
+                        "error_occurred": False,
+                        "error_message": None,
+                        "error_stage": None,
+                        # 重置协商状态
+                        "negotiation_round": 0,
+                        "candidate_email_reply": None,
+                        "proposed_interview_time": None,
+                        "email_sent": False,
+                        "email_sent_at": None,
+                        # 设置新阶段
+                        "current_stage": "email_invite",
+                        # skip_scoring 必须为真。实测 ``goto="email_invite"`` 在这条路径上
+                        # **仍会先经过 screening / scoring 节点**（日志里能看到 route_screening）：
+                        # 不跳过的后果有两个——重复插入 AI 评分（撞
+                        # ix_candidate_ai_scores_candidate_id），以及 scoring 走正常分支后
+                        # 再次发邀请 / 再进一次人工闸门。
+                        "skip_scoring": True,
+                    },
+                ),
+                config={"configurable": {"thread_id": thread_id_of(candidate_id)}},
+            )
+    except Exception as e:
+        logger.exception(
+            "[manual_retry] candidate_id=%s | 启动招聘图失败，已标记处理异常",
+            candidate_id,
         )
+        await mark_candidate_error(
+            candidate_id, f"启动招聘流程失败: {e}", stage="人工重试"
+        )
+        return
 
     logger.info(
         "[manual_retry] candidate_id=%s | 已触发人工重试，跳转至 email_invite",
@@ -331,19 +375,32 @@ async def resume_manual_decision(candidate_id: str, decision: str) -> None:
     from app.core.limiters import task_slot
 
     # 与启动流程 / 候选人回复共用 "recruit" 名额
-    async with task_slot("recruit", settings.RECRUIT_TASK_MAX_CONCURRENCY):
-        await candidate_graph.ainvoke(
-            Command(
-                resume=decision,
-                update={
-                    # 刷新候选人/职位/面试官信息（防止检查点中的旧数据）
-                    "candidate": candidate_schema,
-                    "position": position_schema,
-                    "interviewer": interviewer_schema,
-                },
-            ),
-            config={"configurable": {"thread_id": thread_id}},
+    #
+    # ⚠️ 就地兜底：异常向上抛会被 BackgroundTasks 吞掉，
+    #    图唤醒失败但无人知晓，流程永久卡在「待人工确认」。
+    try:
+        async with task_slot("recruit", settings.RECRUIT_TASK_MAX_CONCURRENCY):
+            await candidate_graph.ainvoke(
+                Command(
+                    resume=decision,
+                    update={
+                        # 刷新候选人/职位/面试官信息（防止检查点中的旧数据）
+                        "candidate": candidate_schema,
+                        "position": position_schema,
+                        "interviewer": interviewer_schema,
+                    },
+                ),
+                config={"configurable": {"thread_id": thread_id}},
+            )
+    except Exception as e:
+        logger.exception(
+            "[manual_decision] candidate_id=%s | decision=%s | 唤醒招聘图失败",
+            candidate_id, decision,
         )
+        await mark_candidate_error(
+            candidate_id, f"唤醒招聘流程失败: {e}", stage="人工闸门"
+        )
+        return
 
     logger.info(
         "[manual_decision] candidate_id=%s | decision=%s | 已唤醒流程",

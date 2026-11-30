@@ -1,0 +1,40 @@
+# Tempo 配置 —— 阶段四（单二进制 / 本地存储）
+#
+# 依据 Tempo 官方单二进制示例改写：
+#   https://github.com/grafana/tempo/blob/main/example/docker-compose/local/tempo-local.yaml
+#
+# ⚠️ 部署前请对照所用 Tempo 版本的文档核对字段。
+
+server:
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:                        # Alloy 走 OTLP/HTTP（:4318）
+        grpc:                        # 应用/其他 SDK 也可用 gRPC（:4317）
+    zipkin:
+    jaeger:
+      protocols:
+        thrift_http:
+        grpc:
+
+ingester:
+  trace_idle_period: 10s
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: 24h              # 链路与 Grafana 数据源按需调整
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /tmp/tempo/wal
+    local:
+      path: /tmp/tempo/blocks
+
+usage_report:
+  reporting_enabled: false

@@ -1,12 +1,14 @@
 # Loki + Promtail 零基础入门教程
 
-> 适用项目：**simplejob**（FastAPI + gunicorn + LangGraph + PostgreSQL + Redis + 邮件机器人，日志在 `logs/workflow.log`、`error.log`、`nodes.log`、`audit.log`）
+> 适用项目：**simplejob**（FastAPI + gunicorn + LangGraph + PostgreSQL + Redis + 邮件机器人，日志在 `logs/workflow.log`、`error.log`、`nodes.log`，审计日志单独放 `logs/audit/audit.log`）
 >
 > 配套文档：[总览篇](./00-监控告警健康检查-总览.md)（监控全景）、[指标篇](./01-Prometheus-指标监控.md)（指标篇）、[monitoring-alerting-healthcheck.md](../monitoring-alerting-healthcheck.md)（落地配置）
 >
 > 前置知识：看得懂 YAML，知道「日志文件」是什么。**不需要**运维背景，不需要用过 ELK。
 >
-> 阅读方式：第 0～2 章建立概念，第 3～4 章跑通链路，**第 5 章标签设计是全局重点**，第 6～8 章是配置与 LogQL，第 9～12 章是进阶与排障。只想要结论直接跳 [15. 一页纸速查](#15-一页纸速查)。
+> 阅读方式：第 0～2 章建立概念，第 3～4 章跑通链路（**§3.4 讲清 Promtail 与 Alloy 的差别**），
+> **第 5 章标签设计是全局重点**，第 6～8 章是配置与 LogQL（**§6.4 是 Alloy 版配置**），
+> 第 9～12 章是进阶与排障。只想要结论直接跳 [15. 一页纸速查](#15-一页纸速查)。
 
 ---
 
@@ -15,10 +17,10 @@
 - [0. Loki 是什么](#0-loki-是什么)
 - [1. 六个核心概念](#1-六个核心概念)
 - [2. 架构全景](#2-架构全景)
-- [3. Promtail 是怎么干活的](#3-promtail-是怎么干活的)
+- [3. Promtail 是怎么干活的（含 3.4 Promtail vs Alloy）](#3-promtail-是怎么干活的)
 - [4. 五分钟跑起来](#4-五分钟跑起来)
 - [5. 标签设计 最重要的一章](#5-标签设计-最重要的一章)
-- [6. promtail 配置逐段讲](#6-promtail-配置逐段讲)
+- [6. promtail 配置逐段讲（含 6.4 Alloy 写法）](#6-promtail-配置逐段讲)
 - [7. LogQL 零基础](#7-logql-零基础)
 - [8. LogQL 实战模板](#8-logql-实战模板)
 - [9. 多行合并与 pipeline stages](#9-多行合并与-pipeline-stages)
@@ -72,8 +74,14 @@ Loki                 →  存储、索引、查询（服务端）
 Grafana              →  查询界面（消费侧）
 ```
 
-> **Promtail 是 Loki 官方的原生采集器**（Go 写的，单机 agent）。
-> 也可以用 **Grafana Alloy**、**Fluent Bit**、**Vector** 等替代；本教程用 Promtail。
+> **采集侧有两个主流选择**（见 [3.4 Promtail vs Alloy](#34-promtail-vs-alloy一文看懂差别)）：
+>
+> * **Promtail** —— Loki 官方的原生采集器（Go，单机 agent）。本教程用它讲概念；
+> * **Grafana Alloy** —— Promtail 的**官方继任者**（Promtail 已于 **2026-03-02 EOL**），
+>   除日志外还能做指标/链路采集。**本项目实际用的是 Alloy**（配置见 `deploy/loki/alloy.alloy`）。
+>
+> 两者在「发现 → 读取 → 加工 → 缓冲 → 推送」这五步上是**同构**的，
+> 所以先学 Promtail 的配置，再看 §3.4 / §6.4 就能无缝迁移到 Alloy。
 
 ---
 
@@ -129,7 +137,7 @@ flowchart LR
     subgraph SRC["日志来源"]
         F1["logs/workflow.log"]
         F2["logs/error.log"]
-        F3["logs/audit.log<br/>JSON Lines"]
+        F3["logs/audit/audit.log<br/>JSON Lines"]
         F4["容器标准输出"]
     end
 
@@ -260,6 +268,191 @@ positions:
 | 日志重复 | 文件轮转 + positions 没跟上 |
 | 延迟很大 | `batchwait` 太长 / Loki 压力大 |
 
+### 3.4 Promtail vs Alloy：一文看懂差别
+
+> 这一节回答一个实际问题：**「我不是要用 Promtail 吗，为什么项目里是 Alloy？」**
+
+#### 3.4.1 先说结论
+
+**Alloy 不是「另一个采集器」，它是 Grafana 官方的「Promtail 继任者 + 更多能力」。**
+
+2026-03-02，Promtail 正式 **EOL**（不再维护、不再修 bug）。Grafana 官方要求用户迁移到 Alloy。
+所以现在的选型问题不是「Promtail 好还是 Alloy 好」，而是
+**「新项目直接上 Alloy；老项目规划迁移」**。
+
+#### 3.4.2 核心差别对照表
+
+| 维度 | **Promtail** | **Grafana Alloy** |
+|---|---|---|
+| 定位 | 只做**日志**的采集 agent | **统一采集器**：日志 + 指标 + 链路 |
+| 状态 | ⛔ **已 EOL**（2026-03-02） | ✅ 官方主推 |
+| 配置语言 | **YAML** | **River**（HCL 风格，不是 YAML） |
+| 配置结构 | 一个大 YAML，`scrape_configs` + `pipeline_stages` | **组件化**：`local.file_match` → `loki.source.file` → `loki.process` → `loki.write` |
+| 管道写法 | 列表式的 `pipeline_stages: [ {multiline: ...}, {regex: ...} ]` | 块式：`stage.multiline { ... }`、`stage.regex { ... }` |
+| 指标采集 | ❌ 不支持（要另配 prometheus-agent / otel-collector） | ✅ `prometheus.relabel` / `prometheus.scrape` |
+| 链路采集 | ❌ 不支持 | ✅ `otelcol.receiver.otlp` + `otelcol.exporter.otlphttp` |
+| 服务发现 | `scrape_configs`（静态/K8s SD） | `discovery.*` 组件族（`discovery.file` / `discovery.kubernetes` …） |
+| 自身指标 | `/metrics`（端口可配） | 内置 `:12345/metrics` 与 Web UI |
+| 学习成本 | 低（YAML，会 Prom 就会一半） | 中（River 语法要适应，但概念一一对应） |
+| 适用场景 | 只有日志、且已存量运行 | 新部署；或需要「日志+指标+链路」一套搞定 |
+
+#### 3.4.3 同构的地方（学了不白学）
+
+两者的**数据流模型完全一样**——这正是本教程先用 Promtail 讲的原因：
+
+```
+Promtail:  scrape_configs → pipeline_stages → clients(Loki)
+Alloy:     loki.source.file → loki.process   → loki.write
+                    ↑ 发现/读取        ↑ 加工          ↑ 推送
+```
+
+连「多行合并 → 正则抽取 → 打标签 → 改时间戳」这四步的**顺序**都一致（见第 9 章）。
+
+#### 3.4.4 配置写法对照（同一条流水线）
+
+**Promtail（§6.1 的写法）**
+
+```yaml
+scrape_configs:
+  - job_name: simplejob
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: simplejob
+          # 用 glob 覆盖轮转文件；审计日志在 audit/ 子目录，不会被匹配
+          __path__: /var/log/simplejob/*.log*
+    pipeline_stages:
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
+      - regex:
+          expression: '^(?P<ts>\S+ \S+)\s+\|\s+(?P<level>\w+)...'
+      - labels:
+          level: level
+      - timestamp:
+          source: ts
+          format: "2006-01-02 15:04:05"
+```
+
+**Alloy（本项目实际用的，节选自 `deploy/loki/alloy.alloy`）**
+
+```river
+// ==========================================
+// 1. 文件发现组件：负责监控并匹配日志文件
+// ==========================================
+local.file_match "simplejob" {
+  path_targets = [{
+    __path__ = "/var/log/simplejob/*.log", // 匹配目录下所有 .log 文件
+    job      = "simplejob",                // 附加静态标签 job
+    env      = "prod",                     // 附加静态标签 env
+  }]
+  sync_period = "5s" // 每 5 秒同步一次文件系统，发现新文件或移除已删除文件
+}
+
+// ==========================================
+// 2. 日志读取组件：负责实时读取文件内容
+// ==========================================
+loki.source.file "simplejob" {
+  targets       = local.file_match.simplejob.targets // 目标文件来自上面的发现组件
+  forward_to    = [loki.process.simplejob.receiver]  // 将读取到的原始日志发送给处理组件
+  tail_from_end = true // 首次启动时从文件末尾开始读取，避免重复采集历史日志
+}
+
+// ==========================================
+// 3. 日志处理组件：负责解析、清洗和打标
+// ==========================================
+loki.process "simplejob" {
+  forward_to = [loki.write.default.receiver] // 处理完毕后发送给写入组件
+
+  // 阶段 1：多行日志合并（处理异常堆栈）
+  stage.multiline {
+    firstline = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}" // 以 YYYY-MM-DD HH:MM:SS 开头视为新日志
+  }
+
+  // 阶段 2：正则提取（提取时间 ts 和级别 level）
+  stage.regex {
+    expression = "^(?P<ts>\\S+ \\S+)\\s+\\|\\s+(?P<level>\\w+)\\s+\\|\\s+(?P<message>.*)$"
+  }
+
+  // 阶段 3：设置标签（将提取出的 level 设为 Loki 的索引标签）
+  stage.labels {
+    values = {
+      level = "", // 空字符串表示使用与键名同名的提取值，即 level
+    }
+  }
+
+  // 阶段 4：设置时间戳（使用日志自带的真实时间）
+  stage.timestamp {
+    source = "ts"                      // 时间来源于正则提取的 ts 字段
+    format = "2006-01-02 15:04:05"     // Go 语言的时间格式模板
+  }
+}
+
+// ==========================================
+// 4. 日志写入组件：负责将日志推送到 Loki 数据库
+// ==========================================
+loki.write "default" {
+  endpoint {
+    url = "http://localhost:3100/loki/api/v1/push" // 替换为你的实际 Loki 地址
+  }
+}
+```
+
+**逐项对应关系**：
+
+| Promtail | Alloy | 说明 |
+|---|---|---|
+| `static_configs[].labels.__path__` | `local.file_match.path_targets` | 「读哪些文件」 |
+| `static_configs[].labels.job/env` | `path_targets` 里的同名键 | 静态标签 |
+| `pipeline_stages: - multiline:` | `stage.multiline { }` | 多行合并 |
+| `pipeline_stages: - regex:` | `stage.regex { }` | 正则抽取 |
+| `pipeline_stages: - labels:` | `stage.labels { }` | 提升为标签 |
+| `pipeline_stages: - timestamp:` | `stage.timestamp { }` | 覆盖时间戳 |
+| `clients.url` | `loki.write.endpoint.url` | 推给谁 |
+| `positions.filename` | `loki.source.file` 默认在 `--storage.path` | 「书签」位置 |
+
+> **完整可运行的 Alloy 配置**见 [§6.4 同一份配置的 Alloy 写法](#64-同一份配置的-alloy-写法)。
+
+#### 3.4.5 Alloy 的独特优势：一条管道喂两个后端
+
+这是选 Alloy 的**决定性理由**，不是「EOL 了所以换」。
+
+本项目阶段四要做链路追踪（OTel → Tempo）。如果继续用 Promtail，还得额外部署
+一个 `opentelemetry-collector`；而 Alloy 自带 OTel 组件，**同一个进程同时干两件事**：
+
+```river
+// 日志 → Loki
+local.file_match "simplejob" { ... } → loki.source.file → loki.process → loki.write
+
+// 链路 → Tempo
+otelcol.receiver.otlp "traces" {
+  grpc { endpoint = "0.0.0.0:4317" }
+  http { endpoint = "0.0.0.0:4318" }
+  output { traces = [otelcol.exporter.otlphttp.tempo.input] }
+}
+otelcol.exporter.otlphttp "tempo" {
+  client { endpoint = "http://tempo:4318" }
+}
+```
+
+少一个容器、少一份配置、少一处升级。**运维面更小**，这在中小团队里价值很高。
+
+#### 3.4.6 迁移注意（官方列出的 Limitations）
+
+| 项 | 影响 |
+|---|---|
+| positions 文件路径/格式 | 与 Promtail 不同；有持久化卷的话要迁移或重新全量读一次 |
+| 自身指标名 | `loki_promtail_*` → Alloy 自己的名字，**看板和告警要同步改** |
+| 自身日志格式 | 与 Promtail 不同 |
+| K8s discovery | DaemonSet 假设不同；**本项目用 docker-compose 读文件，不受影响** |
+
+#### 3.4.7 怎么自检 Alloy 配置
+
+River 语法错误不会像 YAML 那样容易被 `yaml.safe_load` 发现，务必用官方工具：
+
+```bash
+docker run --rm -v "$PWD:/cfg" grafana/alloy:v1.11.0 fmt /cfg/alloy.alloy
+```
+
 ---
 
 ## 4. 五分钟跑起来
@@ -320,7 +513,7 @@ scrape_configs:
       - targets: [localhost]
         labels:
           job: simplejob
-          __path__: /var/log/simplejob/*.log
+          __path__: /var/log/simplejob/*.log*
 ```
 
 ### 4.3 验证
@@ -394,14 +587,18 @@ pipeline_stages:
 | `workflow.log` | `simplejob` | `level` | 主业务日志 |
 | `error.log` | `simplejob` | `level` | 同上，但内容更关键 |
 | `nodes.log` | `simplejob` | `level` | LangGraph 节点日志 |
-| `audit.log` | `simplejob-audit` | `action`、`request_id` | JSON Lines，**单独 job** |
+| `audit.log`（在 `audit/` 子目录） | `simplejob-audit` | `action` | JSON Lines，**单独 job + 单独目录** |
 | `access.log` | `simplejob` | `status` | 如有 |
 
-> **为什么 `audit.log` 要单独一个 job？**
+> **为什么 `audit.log` 要单独一个 job、还单独放子目录？**
 >
 > 1. 它是**结构化 JSON**，解析方式不同（`| json` 即可，不用正则）。
 > 2. 审计日志需要**独立的告警规则**（谁下载了简历、谁删了数据）。
 > 3. 主日志量可能很大，分开后可以单独设保留期。
+> 4. **放在 `audit/` 子目录，让采集侧能靠「目录边界」隔离两类日志**——
+>    否则业务流水线的宽 glob（`/var/log/simplejob/*.log*`）会把 `audit.log`
+>    也匹配走：内容被推两遍，而且审计的 JSON 用业务的正则解析必然失败，
+>    得到一份「字段全空、时间戳还是采集时刻」的脏副本。
 
 ### 5.4 一句话记住
 
@@ -441,7 +638,7 @@ scrape_configs:
         labels:
           job: simplejob
           env: prod
-          __path__: /var/log/simplejob
+          __path__: /var/log/simplejob/*.log*
     pipeline_stages:
       # 1) 多行合并：日志以 "YYYY-MM-DD HH:MM:SS |" 开头
       - multiline:
@@ -469,13 +666,15 @@ scrape_configs:
       - labeldrop:
           - request_id
 
-  # ── 审计日志（JSON Lines，单独标签便于告警）──
+  # ── 审计日志（JSON Lines，单独【目录】+ 单独标签便于告警）──
   - job_name: simplejob-audit
     static_configs:
       - targets: [localhost]
         labels:
           job: simplejob-audit
-          __path__: /var/log/simplejob/audit.log
+          # 审计日志在 audit/ 子目录，用 glob 覆盖轮转文件；
+          # 这样通用 job 的 /var/log/simplejob/*.log* 不会把它一起匹配走。
+          __path__: /var/log/simplejob/audit/*.log*
     pipeline_stages:
       - json:
           expressions:
@@ -509,6 +708,115 @@ scrape_configs:
 > 如果轮转后旧文件**不再匹配 glob**（比如 `__path__` 只写 `workflow.log`），那旧文件就读不到了。
 > 所以要么 `__path__` 指向**目录**（本项目的写法），要么 glob 覆盖轮转文件。
 
+### 6.4 同一份配置的 Alloy 写法
+
+下面这份就是项目实际运行的 `deploy/loki/alloy.alloy`（含阶段四的链路采集）。
+与 §6.1 的 Promtail 配置逐段对应，**数据流完全一致，只是表达方式不同**。
+
+```river
+// ── 业务日志：workflow.log / error.log / nodes.log ──
+// `.log*` 覆盖轮转文件（workflow.log.2026-11-10）；审计日志在 audit/ 子目录，不会被匹配
+local.file_match "simplejob" {
+  path_targets = [{
+    __path__ = "/var/log/simplejob/*.log*",
+    job     = "simplejob",
+    env     = "prod",
+  }]
+}
+
+loki.source.file "simplejob" {
+  targets    = local.file_match.simplejob.targets   // ← 引用发现组件的输出
+  forward_to = [loki.process.simplejob.receiver]     // ← 交给加工组件
+}
+
+loki.process "simplejob" {
+  forward_to = [loki.write.default.receiver]
+
+  stage.multiline {                                  // 多行合并（等价 §6.1 第 1 步）
+    firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"
+    max_wait_time = "3s"
+  }
+
+  stage.regex {                                     // 正则抽字段（等价第 2 步）
+    expression = "^(?P<ts>\\S+ \\S+)\\s+\\|\\s+(?P<level>\\w+)\\s+\\|..."
+  }
+
+  stage.labels {                                     // 只提升低基数维度（等价第 3 步）
+    values = { level = "" }
+  }
+
+  stage.timestamp {                                  // 覆盖时间戳（等价第 4 步）
+    source = "ts"
+    format = "2006-01-02 15:04:05"
+  }
+}
+
+// ── 审计日志：JSON Lines，单独【目录】+ 单独一条流水线 ──
+// 放在 audit/ 子目录，通用流水线的 *.log* 不会进入子目录，两类日志靠目录边界隔离。
+local.file_match "simplejob-audit" {
+  path_targets = [{
+    __path__ = "/var/log/simplejob/audit/*.log*",
+    job     = "simplejob-audit",
+  }]
+}
+loki.source.file "simplejob-audit" {
+  targets    = local.file_match.simplejob-audit.targets
+  forward_to = [loki.process.simplejob_audit.receiver]
+}
+loki.process "simplejob_audit" {
+  forward_to = [loki.write.default.receiver]
+  stage.json {                                       // JSON 直接解析，不用正则
+    expressions = { ts = "ts", action = "action", request_id = "request_id" }
+  }
+  stage.labels      { values = { action = "" } }
+  stage.timestamp   { source = "ts", format = "RFC3339" }
+}
+
+// ── 出口：推给 Loki ──
+loki.write "default" {
+  endpoint { url = "http://loki:3100/loki/api/v1/push" }
+}
+```
+
+#### 与 Promtail 版的差异
+
+| 差异 | Promtail（§6.1） | Alloy（本节） | 为什么 |
+|---|---|---|---|
+| **高基数字段的处理** | `labeldrop` 丢弃 `request_id` | 同样**不提为标签**，只留正文 | 两边都遵守「禁止高基数标签」——见下方说明 |
+| **审计日志解析** | `pipeline_stages: - json:` | `stage.json { expressions = ... }` | 语法不同，语义相同 |
+| **轮转文件** | `__path__` 指目录 + 文件指纹 | `/var/log/simplejob/*.log` glob | Alloy 同样靠指纹跟踪文件 |
+
+> **为什么只提 `level`，不提 `request_id` / `trace_id` / `span_id`**：
+>
+> 它们是高基数字段（每个请求一份），一旦成为 Loki 流标签，就等于
+> **每个请求生成一条独立的日志流**，索引体积、查询时的流数量、Ingester 内存都会被放大。
+>
+> 留在正文里并不影响使用：
+>
+> * 全文搜索 `{job="simplejob"} |= "<trace_id>"`；
+> * Grafana 的「日志 → Tempo」跳转靠数据源的 `derivedFields` 正则**从正文提取** trace_id，
+>   本来就不依赖标签。
+>
+> 若将来需要「按 trace_id 精确过滤」，正确做法是用 `stage.structured_metadata`
+> （不进索引、可查），而不是提为标签——但这要求 Loki 版本支持该查询语法，
+> 切换前先实测一条 `| trace_id="..."` 确认可用。
+
+#### 链路采集部分（阶段四）
+
+```river
+otelcol.receiver.otlp "traces" {
+  grpc { endpoint = "0.0.0.0:4317" }
+  http { endpoint = "0.0.0.0:4318" }
+  output { traces = [otelcol.exporter.otlphttp.tempo.input] }
+}
+otelcol.exporter.otlphttp "tempo" {
+  client { endpoint = "http://tempo:4318" }
+}
+```
+
+应用侧只要把 OTLP 导出地址指向 `alloy:4317/4318`，链路就进 Tempo——
+**不需要额外的 otel-collector 容器**。这是 §3.4.5 说的「一套采集器干两件事」。
+
 ---
 
 ## 7. LogQL 零基础
@@ -519,7 +827,7 @@ LogQL = 日志选择器 + 管道。和 PromQL 完全不同的思路。
 
 ```logql
 {job="simplejob"} |= "ERROR" | json | level="error" | line_format "{{.msg}}"
-└── 流选择器 ──┘ └─过滤─┘ └解析┘ └标签过滤─┘ └─格式化────┘
+└── 流选择器 ──┘    └─过滤─┘    └解析┘ └标签过滤─┘       └─格式化────┘
 ```
 
 ### 7.2 流选择器
@@ -1055,6 +1363,8 @@ topk(10, sum(bytes_over_time({}[1h])) by (job, level))
 - [ ] 用日志内时间做时间戳（`timestamp` stage）
 - [ ] `__path__` 指向目录或覆盖轮转文件
 - [ ] 生产环境开启 WAL（`wal.enabled`）防丢
+- [ ] **新部署直接用 Grafana Alloy**（Promtail 已于 2026-03-02 EOL）；存量 Promtail 规划迁移
+- [ ] 用 Alloy 时先跑官方 `fmt` 自检语法（River 不是 YAML，写错不会立刻报错）
 
 **查询**
 
@@ -1086,7 +1396,8 @@ topk(10, sum(bytes_over_time({}[1h])) by (job, level))
 日志流 = 一组唯一标签组合          → {job="simplejob", level="error"}
 日志行 = 时间戳 + 正文             → 正文不索引，只扫描
 Loki   = 只索引标签的日志系统      → 和 Prometheus 标签体系一致
-Promtail = 采集 agent             → 发现 → 读取 → 加工 → 缓冲 → 推送
+采集器 = Promtail（已 EOL）或 Alloy（官方继任者）
+         → 发现 → 读取 → 加工 → 缓冲 → 推送
 ```
 
 ### 15.2 LogQL 模板
@@ -1144,5 +1455,8 @@ curl -sG http://loki:3100/loki/api/v1/query_range \
 
 - [总览篇](./00-监控告警健康检查-总览.md) —— 监控 / 告警 / 健康检查全景
 - [指标篇](./01-Prometheus-指标监控.md) —— Prometheus 指标篇（标签体系与 Loki 同源）
+- [链路篇](./03-OpenTelemetry与Tempo-链路追踪.md) —— OTel / Tempo，与 Alloy 的 otelcol 组件配套
 - [logging_system.md](../logging_system.md) —— simplejob 日志系统架构（队列 + 监听进程）
-- [monitoring-alerting-healthcheck.md](../monitoring-alerting-healthcheck.md) —— 完整 `promtail-config.yml` / Loki 告警规则
+- [monitoring-alerting-healthcheck.md](../monitoring-alerting-healthcheck.md) —— 完整配置与告警规则
+- **项目实际配置**：`deploy/loki/alloy.alloy`（Alloy）、`deploy/loki/loki-config.yml`、`deploy/loki/rules/simplejob.yaml`
+- **改动记录**：[change2026-11-24.md](../change2026-11-24.md)「阶段三采集器选型改为 Grafana Alloy」

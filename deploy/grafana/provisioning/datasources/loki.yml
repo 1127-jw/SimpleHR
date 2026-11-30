@@ -1,0 +1,20 @@
+# Grafana 数据源：Loki
+#
+# derivedFields：从日志行里抽 trace_id，点一下直接跳到 Tempo 看整条链路。
+# 正则必须与 logging_config.LOG_FORMAT 里的 "trace=..." 对齐。
+apiVersion: 1
+
+datasources:
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: true
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        - name: TraceID
+          matcherRegex: 'trace=([0-9a-f]{32})'
+          url: '${__value.raw}'
+          datasourceUid: tempo

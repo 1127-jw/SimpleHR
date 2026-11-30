@@ -13,6 +13,7 @@ from app.core.db import get_db
 from app.core.redis_client import get_redis
 from app.core import rate_limit
 from app.core.audit import audit
+from app.core.metrics import LOGIN_FAILED, LOGIN_RATE_LIMITED
 from app.schemas.user_schema import UserLoginReqSH, UserLoginResSH, RefreshRequest, LogoutRequest, UserInviteSchema, \
     UserRegisterReqSchema, UserRegisterResSchema, UserListResponseSchema, UserStatusUpdateSchema, \
     DepartmentListRespSchema, DingdingUserRespSchema, AssignDepartmentSchema, HrListRespSchema, UserSH, HrSchema, \
@@ -62,25 +63,40 @@ async def login(
     client_ip = request.client.host if request.client else "unknown"
 
     # 维度 1：单 IP
-    await rate_limit.enforce(
-        r,
-        f"rl:login:ip:{client_ip}",
-        limit=settings.LOGIN_RATE_LIMIT_PER_IP,
-        window=60,
-        detail="登录尝试过于频繁，请 1 分钟后再试",
-    )
+    try:
+        await rate_limit.enforce(
+            r,
+            f"rl:login:ip:{client_ip}",
+            limit=settings.LOGIN_RATE_LIMIT_PER_IP,
+            window=60,
+            detail="登录尝试过于频繁，请 1 分钟后再试",
+        )
+    except HTTPException as e:
+        if e.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            LOGIN_RATE_LIMITED.labels(dimension="ip").inc()
+        raise
     # 维度 2：单账号
-    await rate_limit.enforce(
-        r,
-        f"rl:login:email:{login_data.email}",
-        limit=settings.LOGIN_RATE_LIMIT_PER_EMAIL,
-        window=60,
-        detail="该账号登录尝试过于频繁，请 1 分钟后再试",
-    )
+    try:
+        await rate_limit.enforce(
+            r,
+            f"rl:login:email:{login_data.email}",
+            limit=settings.LOGIN_RATE_LIMIT_PER_EMAIL,
+            window=60,
+            detail="该账号登录尝试过于频繁，请 1 分钟后再试",
+        )
+    except HTTPException as e:
+        if e.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            LOGIN_RATE_LIMITED.labels(dimension="email").inc()
+        raise
 
     try:
         user = await auth_ser.authenticate_user(login_data.email,login_data.password,session)
-    except HTTPException:
+    except HTTPException as e:
+        # 只上报低基数原因；不要带 email/ip（高基数会撑爆 Prometheus）
+        reason = (
+            "user_inactive" if "禁用" in str(e.detail) else "invalid_credentials"
+        )
+        LOGIN_FAILED.labels(reason=reason).inc()
         audit("login.failed", email=login_data.email, ip=client_ip)
         raise
 
@@ -216,8 +232,10 @@ async def dingtalk_authorize(
     current_user: UserModel = Depends(get_current_user),
     r: Redis = Depends(get_redis),
 ):
-    # redirect_uri：必须是公网能够访问的url
-    redirect_uri = urljoin(settings.BACKEND_BASE_URL, "/user/dingtalk/callback")
+    # redirect_uri：必须是公网能够访问的 url。
+    # ⚠️ 与业务路由一样带 /api 前缀；改这里时必须同步更新钉钉开放平台
+    #    应用里配置的「授权回调 URL」，否则授权回调会 404。
+    redirect_uri = urljoin(settings.BACKEND_BASE_URL, "/api/user/dingtalk/callback")
     # state 是一次性随机数，不能直接用 user.id：回调端点无鉴权，
     # 若 state 可预测，攻击者可用自己的授权码把钉钉身份绑到他人账号。
     oauth_state = secrets.token_urlsafe(24)

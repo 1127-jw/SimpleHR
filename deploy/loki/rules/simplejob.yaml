@@ -1,0 +1,51 @@
+# Loki Ruler 日志告警规则（阶段三）
+#
+# 挂载到 Loki 的 /loki/rules/（见 deploy/loki/loki-config.yml 的 ruler.storage.local.directory）。
+# 触达：Loki Ruler → http://alertmanager:9093 → 钉钉（走 Alertmanager 默认路由）。
+#
+# ⚠️ LogQL 语法随版本有差异，上线前请先用 Grafana Explore / `logcli` 验证每条表达式。
+
+groups:
+  - name: simplejob-logs
+    interval: 60s
+    rules:
+      # ERROR 日志突增：应用错误率升高的第一手信号
+      - alert: LogErrorSpike
+        expr: |
+          sum(count_over_time({job="simplejob"} |= "ERROR" [10m])) > 50
+        for: 10m
+        labels:
+          severity: p1
+        annotations:
+          summary: "ERROR 日志 10 分钟内超过 50 条"
+          description: "用 LogQL {{ $values.A }} 定位：{job=\"simplejob\"} |= \"ERROR\""
+
+      # 简历文件缺失激增：上传/存储链路异常的典型表现
+      - alert: ResumeFileMissingSpike
+        expr: |
+          sum(count_over_time({job="simplejob"} |= "简历文件不存在" [10m])) > 20
+        for: 10m
+        labels:
+          severity: p2
+        annotations:
+          summary: "「简历文件不存在」日志 10 分钟内超过 20 条"
+
+      # 登录失败激增：撞库 / 账号爆破
+      - alert: AuditLoginFailedSpike
+        expr: |
+          sum(count_over_time({job="simplejob-audit"} | json | action="login.failed" [10m])) > 50
+        for: 10m
+        labels:
+          severity: p1
+        annotations:
+          summary: "审计日志中 login.failed 10 分钟内超过 50 次"
+
+      # 邮件轮询异常：会直接影响候选人回复的处理时效
+      - alert: MailPollErrorSpike
+        expr: |
+          sum(count_over_time({job="simplejob"} |= "邮件轮询" |= "ERROR" [15m])) > 10
+        for: 15m
+        labels:
+          severity: p1
+        annotations:
+          summary: "邮件轮询错误日志增多（候选人回复可能处理延迟）"

@@ -45,7 +45,12 @@ class PaddleOcr:
                 "model": self.model_name,
                 "optionalPayload": self.optional_payload
             }
-            job_resp = await client.post(self.job_url, json=payload, headers=self.headers)
+            job_resp = await client.post(
+                self.job_url, json=payload, headers=self.headers,
+                # 显式声明 service：告警规则按 paddleocr 过滤，
+                # 依赖域名推导（paddleocr-aistudio-app）无法命中。
+                service="paddleocr",
+            )
         else:
             if not os.path.exists(file):
                 raise ValueError(f"错误：{file}不存在！")
@@ -57,7 +62,8 @@ class PaddleOcr:
             with open(file, "rb") as fp:
                 files = {"file": fp}
                 job_resp = await client.post(
-                    self.job_url, headers=self.headers, data=data, files=files
+                    self.job_url, headers=self.headers, data=data, files=files,
+                    service="paddleocr",
                 )
 
         if job_resp.status_code != 200:
@@ -77,7 +83,9 @@ class PaddleOcr:
         url = f"{self.job_url}/{job_id}"
 
         while True:
-            job_result_response = await client.get(url, headers=self.headers)
+            job_result_response = await client.get(
+                url, headers=self.headers, service="paddleocr"
+            )
             if job_result_response.status_code != 200:
                 raise ValueError(f"获取任务：{job_id}状态错误！")
 
@@ -111,7 +119,7 @@ class PaddleOcr:
         logger.debug("jsonl_url:%s", jsonl_url)
         contents: List[str] = []
 
-        jsonl_response = await get_http_client().get(jsonl_url)
+        jsonl_response = await get_http_client().get(jsonl_url, service="paddleocr")
         if jsonl_response.status_code != 200:
             raise ValueError(f"获取内容失败：{jsonl_response.text}")
 

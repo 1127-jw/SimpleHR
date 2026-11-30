@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.db import AsyncSessionFactory
 from app.models.candidate import CandidateStatusEnum
 from app.repository.resume_repo import CandidateRepo
-from app.workflow.candidate_nodes.terminal_records import record_node_transition
+from app.workflow.candidate_nodes.terminal_records import write_transition
 from app.workflow.candidate_state import CandidateRecruitmentState
 
 settings = get_settings()
@@ -22,12 +22,16 @@ async def error_node(state: CandidateRecruitmentState) -> dict:
     """错误终结点节点。
 
     当任意节点返回 ``current_stage="error"`` 时流转至此。
-    执行：
+    在一个事务内完成：
 
-    1. 记录错误日志
-    2. 更新候选人状态为 ``PROCESSING_ERROR``
+    1. 更新候选人状态为 ``PROCESSING_ERROR``
+    2. 保存 ``error_message``
+    3. 往状态变更链追加「→ 处理异常」
+
+    链写入放在事务内，避免「状态已提交、链没写」的脏状态。
     """
     candidate = state["candidate"]
+    position = state.get("position")
     cid = candidate.id
     error_msg = state.get("error_message", "未知错误")
     error_stage = state.get("error_stage", "unknown")
@@ -45,16 +49,15 @@ async def error_node(state: CandidateRecruitmentState) -> dict:
                     candidate_id=cid,
                     status=CandidateStatusEnum.PROCESSING_ERROR,
                 )
-                # 保存异常信息
                 await repo.update_error_message(
                     candidate_id=cid,
                     error_message=f"[{error_stage}] {error_msg}",
                 )
-        # 状态变更链（与 status 同一语义；放在事务外避免 error_message 回滚影响）
-        await record_node_transition(
-            candidate, state.get("position"),
-            CandidateStatusEnum.PROCESSING_ERROR,
-        )
+                if position is not None:
+                    await write_transition(
+                        session, candidate, position,
+                        CandidateStatusEnum.PROCESSING_ERROR,
+                    )
     except Exception as e:
         logger.critical(
             "[error_node] failed to update status | candidate_id=%s",

@@ -69,6 +69,48 @@ def describe(next_id: str) -> str:
     return "结算" if next_id == NEXT_ID_SETTLED else "归档"
 
 
+async def _write_transition(
+    session,
+    candidate,
+    position,
+    to_status,
+    *,
+    from_status: str | None = None,
+) -> None:
+    """在给定事务内追加状态变更链。"""
+    value = getattr(to_status, "value", to_status)
+    history = CandidateStatusHistoryRepo(session)
+    active = await history.get_active(candidate.id)
+    if active is not None and active.to_status == value:
+        return
+    await history.record_change(
+        candidate.id,
+        to_status=value,
+        from_status=from_status or str(getattr(candidate, "status", "") or None),
+        candidate_email=getattr(candidate, "email", None),
+        position_id=getattr(position, "id", None),
+        position_title=getattr(position, "title", None),
+    )
+
+
+async def write_transition(
+    session,
+    candidate,
+    position,
+    to_status,
+    *,
+    from_status: str | None = None,
+) -> None:
+    """在**调用方已有的事务**内写状态变更链（不改动 ``candidates.status``）。
+
+    给需要在同一事务里「改状态 + 写链」的节点用（如 ``error_node``），
+    避免状态已提交而链未写的脏状态。
+    """
+    await _write_transition(
+        session, candidate, position, to_status, from_status=from_status
+    )
+
+
 async def record_node_transition(
     candidate,
     position,
@@ -92,15 +134,6 @@ async def record_node_transition(
             await CandidateRepo(session).update_candidate_status(
                 candidate_id=candidate.id, status=to_status,
             )
-            history = CandidateStatusHistoryRepo(session)
-            active = await history.get_active(candidate.id)
-            if active is not None and active.to_status == value:
-                return
-            await history.record_change(
-                candidate.id,
-                to_status=value,
-                from_status=from_status or str(getattr(candidate, "status", "") or None),
-                candidate_email=getattr(candidate, "email", None),
-                position_id=getattr(position, "id", None),
-                position_title=getattr(position, "title", None),
+            await _write_transition(
+                session, candidate, position, to_status, from_status=from_status
             )

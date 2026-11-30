@@ -195,7 +195,22 @@ class _Tx:
         return False
 
 
+class _Result:
+    """``session.execute(...)`` 的替身：只支持 ``scalar_one_or_none()``。"""
+
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
 class _Session:
+    # 测试替身必须与真实契约一致：巡检现在会先查一次 candidates.status，
+    # 用它判断流程是否已被 HR 旁路改过（见 timeout_tasks.sweep_stale_email_replies）。
+    # 默认「协商中」——即流程仍在等待回复，巡检应正常 resume。
+    status_to_return = CandidateStatusEnum.NEGOTIATING
+
     def begin(self):
         return _Tx()
 
@@ -204,6 +219,10 @@ class _Session:
 
     async def __aexit__(self, *exc):
         return False
+
+    async def execute(self, statement):
+        # 真实代码只查 status 一列，这里返回替身记录的值
+        return _Result(self.status_to_return)
 
 
 class _StubGraph:
@@ -321,7 +340,10 @@ async def test_timeout_sweep_does_not_open_the_manual_gate(monkeypatch, fake_red
 
     monkeypatch.setattr(timeout_tasks.settings, "GRAPH_OPEN", True)
     monkeypatch.setattr(timeout_tasks, "get_redis", lambda: fake_redis)
-    monkeypatch.setattr(timeout_tasks, "AsyncSessionFactory", lambda: _Session())
+    session = _Session()
+    # HR 已旁路把状态改成「待人工确认」（闸门挂起），不是「协商中」→ 应跳过
+    session.status_to_return = CandidateStatusEnum.PENDING_MANUAL_DECISION
+    monkeypatch.setattr(timeout_tasks, "AsyncSessionFactory", lambda: session)
 
     @dataclass
     class _Row:
@@ -334,6 +356,9 @@ async def test_timeout_sweep_does_not_open_the_manual_gate(monkeypatch, fake_red
 
         async def list_stale_negotiating(self, cutoff, limit=200):
             return [_Row()]
+
+        async def mark_archived(self, candidate_id, *, to_status, from_status=None, **kw):
+            return None
 
     monkeypatch.setattr(timeout_tasks, "CandidateStatusHistoryRepo", _HistoryRepo)
 

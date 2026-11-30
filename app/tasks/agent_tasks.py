@@ -23,9 +23,14 @@ settings = get_settings()
 GRAPH_RECURSION_LIMIT = 40
 
 
-async def _mark_processing_error(candidate_id: str, error_msg: str) -> None:
+async def _mark_processing_error(
+    candidate_id: str,
+    error_msg: str,
+    *,
+    stage: str | None = None,
+) -> None:
     """向后兼容的别名；实现见 ``candidate_status_ser.mark_candidate_error``。"""
-    await mark_candidate_error(candidate_id, error_msg)
+    await mark_candidate_error(candidate_id, error_msg, stage=stage)
 
 
 async def run_candidate_agent(
@@ -113,7 +118,7 @@ async def _run_candidate_agent_impl(
                 f"[agent_task] candidate_id={candidate.id} | infra_error={e.message} | code={e.code}",
                 exc_info=True,
             )
-            await _mark_processing_error(candidate.id, e.message)
+            await _mark_processing_error(candidate.id, e.message, stage="旧 Agent 模式")
             return None
     else:
         # 图模式：使用 LangGraph 状态图
@@ -168,7 +173,9 @@ async def _run_candidate_agent_impl(
                 exc_info=True,
             )
             await _mark_processing_error(
-                candidate.id, f"状态图迭代超出上限（{GRAPH_RECURSION_LIMIT}），疑似路由死循环"
+                candidate.id,
+                f"状态图迭代超出上限（{GRAPH_RECURSION_LIMIT}），疑似路由死循环",
+                stage="状态图",
             )
             return None
         except (ExternalServiceError, AppException) as e:
@@ -177,5 +184,5 @@ async def _run_candidate_agent_impl(
                 f"[agent_task] candidate_id={candidate.id} | infra_error={e.message} | code={e.code}",
                 exc_info=True,
             )
-            await _mark_processing_error(candidate.id, e.message)
+            await _mark_processing_error(candidate.id, e.message, stage="状态图")
             return None

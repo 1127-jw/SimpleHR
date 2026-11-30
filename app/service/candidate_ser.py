@@ -19,6 +19,7 @@ import logging
 import aiofiles
 from redis.asyncio import Redis
 from app.core.config import get_settings
+from app.core.metrics import RESUME_UPLOAD_TOTAL
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ async def resume_upload_service(
         # 在数据库中只保存文件名
         file_name = Path(file_path).name
         resume = await resume_repo.create_resume(file_path=file_name, uploader_id=current_user.id)
+        RESUME_UPLOAD_TOTAL.inc()
         return resume
 
 

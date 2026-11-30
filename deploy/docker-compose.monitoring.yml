@@ -1,0 +1,183 @@
+# 监控栈编排
+#
+# 用法（在 deploy/ 目录下，与主编排合并启动，共享 internal 网络）：
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+#
+# 已启用：Prometheus / Alertmanager(+钉钉) / 各 exporter / Blackbox /
+#         Loki + Grafana Alloy + Grafana（日志与看板）/ Tempo（链路）。
+# 阶段五的合成监控脚本是应用侧的 Cron，不在这里。
+#
+
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.0
+    restart: unless-stopped
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prom_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle          # 允许 SIGHUP/POST /-/reload 热加载
+      # Alloy 把 postgres/redis/blackbox 的指标 remote_write 到这里
+      # （Prometheus 只负责存储 + 告警规则，不再直接抓这三个 exporter）
+      - --web.remote-write-receiver
+    ports:
+      # ⚠️ 默认只绑回环：监控数据（QPS/错误率/连接数/候选人分布）不应公网可读。
+      #    需要外部访问时二选一：
+      #      1) SSH 隧道：ssh -L 9090:127.0.0.1:9090 user@server  （推荐）
+      #      2) 设 MONITORING_BIND=0.0.0.0 对外，并务必配置
+      #         deploy/prometheus/web-config.yml（Basic Auth），否则形同裸奔
+      - "${MONITORING_BIND:-127.0.0.1}:9090:9090"
+    networks: [internal]
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    env_file: .env                    # SMTP_* / DINGTALK_TOKEN / ALERT_EMAIL
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      # 静默规则 / 抑制状态 / 通知日志要落盘，否则重启即丢
+      # （表现为「刚配的静默又响了」）
+      - am_data:/data
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/data
+    ports:
+      # ⚠️ 同上。Alertmanager 的 /api/v2/silences 可创建静默规则压制全部告警，
+      #    裸暴露等于把「关停告警系统」的按钮挂在公网上。
+      - "${MONITORING_BIND:-127.0.0.1}:9093:9093"
+    networks: [internal]
+
+  # 钉钉转发服务：把 Alertmanager 的标准 webhook 渲染成钉钉机器人消息
+  # （Alertmanager 不能直接发钉钉；自建的理由见 server.py 顶部注释）
+  dingtalk-webhook:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.dingtalk-webhook
+    restart: unless-stopped
+    env_file: .env                    # DINGTALK_TOKEN / DINGTALK_SECRET
+    # 不暴露端口：只在内网给 Alertmanager 调用（它没有认证，别对外）
+    networks: [internal]
+
+  # postgres / redis / blackbox 三个 exporter 已内嵌进 Alloy
+  # （prometheus.exporter.* 组件 + remote_write，见 deploy/loki/alloy.alloy）。
+  # 少三个容器，指标仍进同一个 Prometheus。
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    volumes: ["/:/host:ro"]
+    command: ["--path.rootfs=/host"]
+    networks: [internal]
+
+  # 短死任务（合成监控，阶段五启用；先抓不影响）
+  pushgateway:
+    image: prom/pushgateway:v1.9.0
+    restart: unless-stopped
+    networks: [internal]
+
+  # ------------------------------------------------------------------
+  # 阶段五：合成监控（外部视角拨测 + 死开关）
+  #
+  # 每 5 分钟从**监控栈一侧**访问业务接口，把成功/耗时推给 Pushgateway。
+  # 关注的是「用户能不能用」，与应用自身的 /metrics（进程内视角）互补。
+  # ------------------------------------------------------------------
+  synthetics:
+    # 复用后端镜像（在 deploy/docker-compose.yml 里 build 并打了 simplejob-app:latest）
+    image: simplejob-app:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SMOKE_BASE_URL: ${SYNTHETICS_BASE_URL:-http://backend:8000}
+      PUSHGATEWAY_URL: http://pushgateway:9091
+      SYNTHETICS_INTERVAL_SECONDS: ${SYNTHETICS_INTERVAL_SECONDS:-300}
+    volumes:
+      - ./scripts/synthetics-loop.sh:/usr/local/bin/synthetics-loop.sh:ro
+    command: ["sh", "/usr/local/bin/synthetics-loop.sh"]
+    depends_on:
+      - backend
+      - pushgateway
+    networks: [internal]
+
+  # ------------------------------------------------------------------
+  # 阶段三：Loki + Grafana Alloy + Grafana
+  #
+  # ⚠️ 采集器用 Alloy 而不是 Promtail：Promtail 已于 2026-03-02 EOL。
+  #    配置见 deploy/loki/alloy.alloy（River 语法，不是 YAML）。
+  # ------------------------------------------------------------------
+  loki:
+    image: grafana/loki:3.2.0
+    restart: unless-stopped
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./loki:/etc/loki:ro
+      - loki_data:/loki
+    # 与 Prometheus 一致：默认只绑回环（Loki 无鉴权时尤其不该公网可读，
+    # 排障走 SSH 隧道；Grafana 通过内网访问它）
+    ports: ["${MONITORING_BIND:-127.0.0.1}:3100:3100"]
+    networks: [internal]
+
+  alloy:
+    image: grafana/alloy:v1.11.0
+    restart: unless-stopped
+    env_file: .env                    # 预留：后续如需给 exporter 传凭据
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./loki/alloy.alloy:/etc/alloy/config.alloy:ro
+      - ../logs:/var/log/simplejob:ro      # 与应用共享日志目录
+      # blackbox 模块定义（prometheus.exporter.blackbox 读它）
+      - ./blackbox/blackbox.yml:/etc/alloy/blackbox.yml:ro
+      # PG 连接串：由部署时生成，不入库（见 .gitignore 的 secrets/）
+      - ./loki/secrets:/etc/alloy/secrets:ro
+    depends_on: [loki]
+    networks: [internal]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    env_file: .env                          # GF_SECURITY_ADMIN_PASSWORD 等
+    environment:
+      # ⚠️ 默认只绑回环：Grafana 里能看全部看板 + Loki 日志面板（含 request_id、
+      #    用户操作、业务内容），且前端全站没配 TLS，对外暴露等于明文传密码。
+      #    排障走 SSH 隧道；确实要对外再单独上 HTTPS 反代（别用 Basic Auth 代替 TLS）。
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"          # 头像请求会外泄邮箱哈希
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports: ["${MONITORING_BIND:-127.0.0.1}:3000:3000"]
+    depends_on: [prometheus, loki]
+    networks: [internal]
+
+  # ------------------------------------------------------------------
+  # 阶段四：Tempo（链路存储）
+  #
+  # 采集侧**不单独起 otel-collector**：Alloy 已内置 OTLP 接收/导出能力
+  # （otelcol.receiver.otlp → otelcol.exporter.otlphttp → tempo），
+  # 一套组件同时管日志与链路，运维面更小。
+  # ------------------------------------------------------------------
+  tempo:
+    image: grafana/tempo:2.6.0
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/tempo-config.yml"]
+    volumes: ["./tempo:/etc/tempo:ro"]
+    networks: [internal]
+
+volumes:
+  prom_data:
+  am_data:        # Alertmanager 静默/抑制/通知日志
+  loki_data:
+  grafana_data:
+
+networks:
+  internal:
+    driver: bridge

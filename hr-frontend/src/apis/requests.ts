@@ -1,4 +1,4 @@
-﻿import axios, { type AxiosInstance, type AxiosRequestConfig, type InternalAxiosRequestConfig } from 'axios'
+import axios, { type AxiosInstance, type AxiosRequestConfig, type InternalAxiosRequestConfig } from 'axios'
 import { useUserStore } from '@/stores/user'
 import router from '@/router'
 
@@ -9,7 +9,9 @@ class HttpRequest {
   private waitQueue: Array<(token: string) => void> = []
 
   constructor() {
-    const baseURL = import.meta.env.VITE_API_BASE_URL
+    // 生产构建：VITE_API_BASE_URL=/api，由 Nginx 的 location /api/ 反代到后端；
+    // 本地开发：.env.development 指向 http://127.0.0.1:8000/api 直连。
+    const baseURL = import.meta.env.VITE_API_BASE_URL ?? ''
     this.baseURL = baseURL
 
     this.instance = axios.create({

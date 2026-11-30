@@ -237,16 +237,11 @@ def test_periodic_task_first_run_after_startup_delay(monkeypatch):
             cls.runs += 1
 
     # 启动宽限 0.01s、调度周期 5s：若仍等一整个周期，0.05s 内不会执行
-    monkeypatch.setattr(
-        pt, "settings",
-        types.SimpleNamespace(
-            BACKGROUND_TASK_STARTUP_DELAY_SECONDS=0.01,
-            BACKGROUND_TASK_RETRY_TIMES=0,
-            BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS=1.0,
-            BACKGROUND_TASK_RETRY_MAX_DELAY_SECONDS=1.0,
-        ),
-    )
+    monkeypatch.setattr(pt, "settings", _fake_settings())
     monkeypatch.setattr(Dummy, "_next_delay_seconds", classmethod(lambda cls: 5.0))
+    monkeypatch.setattr(
+        Dummy, "_max_interval_seconds", classmethod(lambda cls: 5.0)
+    )
     monkeypatch.setattr(
         Dummy, "_resolve_mode", classmethod(lambda cls: scheduler.MODE_INTERVAL)
     )
@@ -275,10 +270,8 @@ def test_mail_poll_timer_survives_poll_error(monkeypatch):
     monkeypatch.setattr(MailPollTimer, "_next_delay_seconds", classmethod(lambda cls: 0.01))
     monkeypatch.setattr(
         pt, "settings",
-        types.SimpleNamespace(
+        _fake_settings(
             BACKGROUND_TASK_RETRY_TIMES=0,            # 不重试，直接算执行失败
-            BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS=1.0,
-            BACKGROUND_TASK_RETRY_MAX_DELAY_SECONDS=1.0,
             PERIODIC_TASK_FAILURE_ALERT_THRESHOLD=1,
         ),
     )
@@ -362,6 +355,28 @@ def test_run_with_retry_cancel_not_retried():
 
 # ==================== 执行失败计数与告警 ====================
 
+def _fake_settings(**overrides):
+    """构造 ``PeriodicTaskManager`` 测试用的 settings 替身。
+
+    必须覆盖基类实际会读到的全部字段——``_on_success`` / ``_on_failure``
+    里的 ``heartbeat()`` 会调 ``_max_interval_seconds()``，
+    少一个字段就会 AttributeError。
+    """
+    import types
+
+    base = dict(
+        BACKGROUND_TASK_STARTUP_DELAY_SECONDS=0.01,
+        BACKGROUND_TASK_RETRY_TIMES=0,
+        BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS=1.0,
+        BACKGROUND_TASK_RETRY_MAX_DELAY_SECONDS=1.0,
+        PERIODIC_TASK_FAILURE_ALERT_THRESHOLD=1,
+        PERIODIC_TASK_DEV_INTERVAL_SECONDS=15,
+        PERIODIC_TASK_DAILY_TIMES="08:00,12:00,17:00,24:00",
+    )
+    base.update(overrides)
+    return types.SimpleNamespace(**base)
+
+
 def _make_dummy_periodic(monkeypatch, *, fail: bool, threshold: int = 3):
     """构造一个可控成败的周期任务子类，并把时间参数压缩到毫秒级。"""
     import types
@@ -379,14 +394,14 @@ def _make_dummy_periodic(monkeypatch, *, fail: bool, threshold: int = 3):
             if cls.should_fail:
                 raise RuntimeError("boom")
 
-    monkeypatch.setattr(pt, "settings", types.SimpleNamespace(
-        BACKGROUND_TASK_STARTUP_DELAY_SECONDS=0.01,
+    monkeypatch.setattr(pt, "settings", _fake_settings(
         BACKGROUND_TASK_RETRY_TIMES=0,            # 不重试，直接算执行失败
-        BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS=1.0,
-        BACKGROUND_TASK_RETRY_MAX_DELAY_SECONDS=1.0,
         PERIODIC_TASK_FAILURE_ALERT_THRESHOLD=threshold,
     ))
     monkeypatch.setattr(Dummy, "_next_delay_seconds", classmethod(lambda cls: 0.01))
+    monkeypatch.setattr(
+        Dummy, "_max_interval_seconds", classmethod(lambda cls: 0.01)
+    )
     monkeypatch.setattr(
         Dummy, "_resolve_mode", classmethod(lambda cls: scheduler.MODE_INTERVAL)
     )
@@ -472,17 +487,11 @@ def test_all_task_logs_use_the_same_identifying_name(monkeypatch, caplog):
     class Dummy(pt.PeriodicTaskManager):
         _task_name = "dummy"
 
-    monkeypatch.setattr(
-        pt, "settings",
-        types.SimpleNamespace(
-            BACKGROUND_TASK_STARTUP_DELAY_SECONDS=0.01,
-            BACKGROUND_TASK_RETRY_TIMES=0,
-            BACKGROUND_TASK_RETRY_BASE_DELAY_SECONDS=1.0,
-            BACKGROUND_TASK_RETRY_MAX_DELAY_SECONDS=1.0,
-            PERIODIC_TASK_FAILURE_ALERT_THRESHOLD=1,
-        ),
-    )
+    monkeypatch.setattr(pt, "settings", _fake_settings())
     monkeypatch.setattr(Dummy, "_next_delay_seconds", classmethod(lambda cls: 5.0))
+    monkeypatch.setattr(
+        Dummy, "_max_interval_seconds", classmethod(lambda cls: 5.0)
+    )
     monkeypatch.setattr(
         Dummy, "_resolve_mode", classmethod(lambda cls: scheduler.MODE_INTERVAL)
     )

@@ -31,8 +31,14 @@ services:
     build:
       context: ..
       dockerfile: deploy/docker/Dockerfile.backend
+    # 打标签：合成监控容器（见 docker-compose.monitoring.yml）复用同一个镜像，
+    image: simplejob-app:latest
     restart: unless-stopped
     env_file: .env
+    environment:
+      # 不需要追踪时把 TRACE_ENABLED 设为 false 即可，应用其余行为不变
+      TRACE_ENABLED: ${TRACE_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://alloy:4318}
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,10 +49,11 @@ services:
       - ../attachments:/app/attachments
       - ../logs:/app/logs
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
-      interval: 30s
-      timeout: 5s
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/readyz || exit 1"]
+      interval: 15s
+      timeout: 3s
       retries: 3
+      start_period: 40s      # 邮件机器人 IMAP 连接较慢
     networks: [internal]
 
   frontend:

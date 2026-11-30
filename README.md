@@ -28,7 +28,7 @@
 | **登录限流** | 基于 Redis 滑动窗口 + Lua 原子脚本的 IP / 账号双维度限流 |
 | **安全审计日志** | 登录、简历下载、删除等敏感操作写入独立 `audit.log`（JSON Lines） |
 | **非阻塞结构化日志** | 队列异步落盘，不阻塞业务线程 / 事件循环；节点日志独立归档 |
-| **全链路 Request ID** | 每个请求分配 `X-Request-ID`，贯穿日志与审计，便于追踪 |
+| **全链路 Request ID** | 由 Nginx（`$request_id`）生成并注入 `X-Request-ID`，贯穿访问日志、应用日志与审计；直连后端时由中间件兜底生成 |
 
 ---
 
@@ -553,73 +553,78 @@ logger.info(...) → QueueHandler → 队列 → 监听进程/线程 → 文件
 
 ## 🔌 API 概览
 
+> **所有业务接口统一带 `/api` 前缀**（定义在 `app/routers/__init__.py::API_PREFIX`）。
+> 健康检查（`/healthz` `/readyz` `/startupz`）与 `/metrics` 不带前缀，走内网直连。
+>
+> 本地开发：`http://127.0.0.1:8000/api/...`；接口文档在 `/api/docs`。
+
 ### 用户 / 认证
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/user/token` | 登录（邮箱 + 密码，带限流） |
-| POST | `/user/refresh` | 刷新 Access Token |
-| POST | `/user/logout` | 登出（吊销 Refresh Token） |
-| POST | `/user/password` | 修改密码 |
-| GET | `/user/me` | 当前登录用户 |
-| POST | `/user/invite` | 邀请用户（发送邀请码邮件） |
-| POST | `/user/register` | 注册（需邀请码） |
-| GET | `/user/list` | 员工列表（分页） |
-| PATCH | `/user/status/update` | 修改员工状态 |
-| GET | `/user/department/list` | 部门列表 |
-| POST | `/user/assign/department` | 给 HR 分配部门 |
-| GET | `/user/hr/list` | HR 列表 |
-| GET | `/user/dingtalk/authorize` | 获取钉钉授权 URL |
-| GET | `/user/dingtalk/callback` | 钉钉 OAuth 回调 |
-| GET | `/user/dingtalk/account` | 获取已绑定的钉钉账号 |
+| POST | `/api/user/token` | 登录（邮箱 + 密码，带限流） |
+| POST | `/api/user/refresh` | 刷新 Access Token |
+| POST | `/api/user/logout` | 登出（吊销 Refresh Token） |
+| POST | `/api/user/password` | 修改密码 |
+| GET | `/api/user/me` | 当前登录用户 |
+| POST | `/api/user/invite` | 邀请用户（发送邀请码邮件） |
+| POST | `/api/user/register` | 注册（需邀请码） |
+| GET | `/api/user/list` | 员工列表（分页） |
+| PATCH | `/api/user/status/update` | 修改员工状态 |
+| GET | `/api/user/department/list` | 部门列表 |
+| POST | `/api/user/assign/department` | 给 HR 分配部门 |
+| GET | `/api/user/hr/list` | HR 列表 |
+| GET | `/api/user/dingtalk/authorize` | 获取钉钉授权 URL |
+| GET | `/api/user/dingtalk/callback` | 钉钉 OAuth 回调 |
+| GET | `/api/user/dingtalk/account` | 获取已绑定的钉钉账号 |
 
 ### 职位管理
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/position/create` | 创建职位 |
-| GET | `/position/list` | 职位列表 |
-| PATCH | `/position/{id}` | 更新职位 |
-| DELETE | `/position/delete/{id}` | 删除职位 |
+| POST | `/api/position/create` | 创建职位 |
+| GET | `/api/position/list` | 职位列表 |
+| PATCH | `/api/position/{id}` | 更新职位 |
+| DELETE | `/api/position/delete/{id}` | 删除职位 |
 
 ### 候选人管理
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/candidate/resume/upload` | 上传简历（PDF/Word/图片） |
-| POST | `/candidate/resume/parse` | 触发简历解析（后台任务） |
-| GET | `/candidate/resume/parse/{task_id}` | 查询解析任务状态 |
-| POST | `/candidate/create` | 创建候选人（触发招聘流程） |
-| GET | `/candidate/list` | 候选人列表（按职位/状态筛选） |
-| PATCH | `/candidate/{id}/status` | 更新候选人状态（含人工通过/重试） |
-| DELETE | `/candidate/{id}` | 删除候选人（含关联数据） |
-| GET | `/candidate/ai-score/{id}` | 获取 AI 评分详情 |
-| GET | `/candidate/candidate/7d` | 近 7 天新增候选人统计 |
-| GET | `/candidate/{id}/resume` | 下载简历（鉴权） |
-| POST | `/candidate/{id}/manual-decision` | 人工决定是否发送面试邀请（唤醒暂停的招聘图） |
+| POST | `/api/candidate/resume/upload` | 上传简历（PDF/Word/图片） |
+| POST | `/api/candidate/resume/parse` | 触发简历解析（后台任务） |
+| GET | `/api/candidate/resume/parse/{task_id}` | 查询解析任务状态 |
+| POST | `/api/candidate/create` | 创建候选人（触发招聘流程） |
+| GET | `/api/candidate/list` | 候选人列表（按职位/状态筛选） |
+| PATCH | `/api/candidate/{id}/status` | 更新候选人状态（含人工通过/重试） |
+| DELETE | `/api/candidate/{id}` | 删除候选人（含关联数据） |
+| GET | `/api/candidate/ai-score/{id}` | 获取 AI 评分详情 |
+| GET | `/api/candidate/candidate/7d` | 近 7 天新增候选人统计 |
+| GET | `/api/candidate/{id}/resume` | 下载简历（鉴权） |
+| POST | `/api/candidate/{id}/manual-decision` | 人工决定是否发送面试邀请（唤醒暂停的招聘图） |
 
 ### 邮件投递确认台
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/mail-submissions` | 投递列表（按状态筛选） |
-| GET | `/mail-submissions/{id}` | 投递详情 |
-| POST | `/mail-submissions/{id}/confirm` | 确认投递（建人并起图） |
-| POST | `/mail-submissions/{id}/reject` | 拒绝投递 |
+| GET | `/api/mail-submissions` | 投递列表（按状态筛选） |
+| GET | `/api/mail-submissions/{id}` | 投递详情 |
+| POST | `/api/mail-submissions/{id}/confirm` | 确认投递（建人并起图） |
+| POST | `/api/mail-submissions/{id}/reject` | 拒绝投递 |
 
 ### 意图复核
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/mail-reviews` | 复核列表（按状态筛选，HR/超管） |
-| GET | `/mail-reviews/{id}` | 复核详情 |
-| POST | `/mail-reviews/{id}/resolve` | 确认意图并执行 / 忽略 |
+| GET | `/api/mail-reviews` | 复核列表（按状态筛选，HR/超管） |
+| GET | `/api/mail-reviews/{id}` | 复核详情 |
+| POST | `/api/mail-reviews/{id}/resolve` | 确认意图并执行 / 忽略 |
 
 ### 日程
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/calendar/events?days=7` | 我的日程（未来 N 天，需绑定钉钉；未绑定返回 400） |
+| GET | `/api/calendar/events?days=7` | 我的日程（未来 N 天，需绑定钉钉；未绑定返回 400） |
 
 ---
 

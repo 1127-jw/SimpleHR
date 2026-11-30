@@ -1,0 +1,247 @@
+// Grafana Alloy —— 日志+链路 采集
+//
+//  语法自检：docker run --rm -v $PWD:/cfg grafana/alloy:v1.11.0 fmt /cfg/alloy.alloy
+//
+// ==================================================================
+// 日志采集
+// ==================================================================
+
+// 业务日志：workflow.log / error.log / nodes.log（按天轮转，带历史文件）
+//
+// ⚠️ 用 `.log*` 而不是 `.log`：轮转后的文件叫 `workflow.log.2026-11-10`，
+//    不以 `.log` 结尾，用 `.log` 会漏掉全部历史文件。
+// ⚠️ 审计日志在【子目录】audit/ 下，不会被这个 glob 匹配——两类日志靠目录边界隔离。
+local.file_match "simplejob" {
+  path_targets = [{
+    __path__ = "/var/log/simplejob/*.log*",
+    job     = "simplejob",
+    env     = "prod",
+  }]
+}
+
+// 审计日志：JSON Lines，单独目录 + 单独标签便于做安全告警
+local.file_match "simplejob-audit" {
+  path_targets = [{
+    __path__ = "/var/log/simplejob/audit/*.log*",
+    job     = "simplejob-audit",
+  }]
+}
+
+loki.source.file "simplejob" {
+  targets    = local.file_match.simplejob.targets
+  forward_to = [loki.process.simplejob.receiver]
+}
+
+loki.source.file "simplejob-audit" {
+  targets    = local.file_match.simplejob-audit.targets
+  forward_to = [loki.process.simplejob_audit.receiver]
+}
+
+loki.process "simplejob" {
+  forward_to = [loki.write.default.receiver]
+
+  // 多行合并：日志以 "YYYY-MM-DD HH:MM:SS |" 开头（见 logging_config.LOG_FORMAT）
+  stage.multiline {
+    firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"
+    max_wait_time = "3s"
+  }
+
+  // 抽字段：ts / level / logger / func / line / thread / req / trace / span
+  stage.regex {
+    expression = "^(?P<ts>\\S+ \\S+)\\s+\\|\\s+(?P<level>\\w+)\\s+\\|\\s+(?P<logger>[^|:]+):(?P<func>[^:]+):(?P<line>\\d+)\\s+\\|\\s+(?P<thread>[^|]+)\\s+\\|\\s+req=(?P<request_id>\\S+)\\s+\\|\\s+trace=(?P<trace_id>\\S+)\\s+span=(?P<span_id>\\S+)\\s+\\|\\s+(?P<msg>.*)$"
+  }
+
+  stage.labels {
+    // ⚠️ 只提升低基数维度。
+    //
+    // request_id / trace_id / span_id 是高基数字段（每个请求一份），
+    // 一旦成为 Loki 流标签，就会「每个请求生成一条独立日志流」，
+    // 索引体积、查询时的流数量、Ingester 内存都会被放大。
+    //
+    // 它们仍保留在【日志正文】里，因此：
+    //   * 全文搜索 {job="simplejob"} |= "<trace_id>" 可用；
+    //   * Grafana 的日志→链路跳转靠 derivedFields 正则从正文提取，不依赖标签；
+    //   * 将来若需要精确过滤且 Loki 版本支持，再改用 stage.structured_metadata。
+    values = { level = "" }
+  }
+
+  stage.timestamp {
+    source = "ts"
+    format = "2006-01-02 15:04:05"
+  }
+}
+
+loki.process "simplejob_audit" {
+  forward_to = [loki.write.default.receiver]
+
+  stage.json {
+    expressions = {
+      ts         = "ts",
+      action     = "action",
+      request_id = "request_id",
+      detail     = "detail",
+    }
+  }
+
+  stage.labels {
+    values = { action = "" }
+  }
+
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339"
+  }
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+  external_labels = {}
+}
+
+// ==================================================================
+// 链路采集：OTLP → Tempo
+// ==================================================================
+
+otelcol.receiver.otlp "traces" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  // 先过尾部采样，再导出（顺序很重要）
+  output {
+    traces = [otelcol.processor.tail_sampling.default.input]
+  }
+}
+
+// ==================================================================
+// 尾部采样（tail sampling）
+// ==================================================================
+//
+// 语义：**多条 policy 之间是 OR** —— 命中任意一条就保留整条 trace。
+//   keep-errors : 任一 span 状态为 ERROR
+//   keep-slow   : 整条 trace 耗时 > 1s
+//
+// ⚠️ 关键前提：尾部采样只能决定「已经送到 Alloy 的 trace」。
+//    应用侧默认 ParentBased(TraceIdRatioBased(0.1)) 会在**源头**丢掉 90%，
+//    那部分救不回来。想让「出错必留」，需要二选一：
+//      a) TRACE_SAMPLE_RATE=1.0（SDK 全量发送，Alloy CPU/内存上升）
+//      b) 保持 0.1，接受「只有被抽中的错误才留得下来」
+//    本项目默认走 b)；排障期可临时设 a)。
+//
+// 若想改成「三条同时满足才保留」，用 `type = "and"` + `and_sub_policy {}`。
+otelcol.processor.tail_sampling "default" {
+  policy {
+    name = "keep-errors"
+    type = "status_code"
+    status_code {
+      status_codes = ["ERROR"]
+    }
+  }
+
+  policy {
+    name = "keep-slow"
+    type = "latency"
+    latency {
+      threshold = "1s"
+    }
+  }
+
+  output {
+    traces = [otelcol.exporter.otlphttp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlphttp "tempo" {
+  client {
+    endpoint = "http://tempo:4318"
+    tls {
+      insecure = true
+    }
+  }
+}
+
+// ==================================================================
+// 指标采集：三个无状态 exporter 内嵌进 Alloy，抓取后 remote_write
+//         给 Prometheus（存储 + 告警规则仍在 Prometheus）
+// ==================================================================
+//
+// 为什么不全交给 Alloy / 为什么不保留独立 exporter：
+//   * postgres / redis / blackbox 都是**无状态抓取**，内嵌可省掉 3 个容器；
+//   * Prometheus 仍是「监控服务器」（TSDB + 22 条告警规则 + Alertmanager），
+//     Alloy 只是采集代理——两者不是替代关系；
+//   * node-exporter 保留为独立容器：它需要宿主机的 /proc、网卡视角，内嵌反而麻烦；
+//   * pushgateway 语义特殊（短死任务），也不动。
+
+// PG 连接串单独放文件（不写进配置仓库）：
+//   mkdir -p deploy/loki/secrets && \
+//   printf '%s' "postgresql://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_NAME}?sslmode=disable" \
+//     > deploy/loki/secrets/postgres-dsn.txt
+local.file "pg_dsn" {
+  filename  = "/etc/alloy/secrets/postgres-dsn.txt"
+  is_secret = true
+}
+
+prometheus.exporter.postgres "default" {
+  data_source_names = [local.file.pg_dsn.content]
+}
+
+prometheus.exporter.redis "default" {
+  redis_addr = "redis:6379"
+}
+
+prometheus.exporter.blackbox "default" {
+  config_file = "/etc/alloy/blackbox.yml"
+
+  target {
+    name    = "blackbox"
+    address = "http://backend:8000/healthz"
+    module  = "http_2xx"
+  }
+
+  target {
+    name    = "blackbox"
+    address = "http://backend:8000/readyz"
+    module  = "http_2xx"
+  }
+}
+
+// instance 标签改成被探测的 URL——告警表达式靠它区分 healthz / readyz：
+//   probe_success{job="blackbox", module="http_2xx", instance=~".*readyz.*"}
+discovery.relabel "blackbox" {
+  targets = prometheus.exporter.blackbox.default.targets
+
+  rule {
+    source_labels = ["__param_target"]
+    target_label  = "instance"
+  }
+}
+
+prometheus.scrape "postgres" {
+  targets      = prometheus.exporter.postgres.default.targets
+  scrape_interval = "15s"
+  forward_to   = [prometheus.remote_write.prometheus.receiver]
+}
+
+prometheus.scrape "redis" {
+  targets      = prometheus.exporter.redis.default.targets
+  scrape_interval = "15s"
+  forward_to   = [prometheus.remote_write.prometheus.receiver]
+}
+
+prometheus.scrape "blackbox" {
+  targets      = discovery.relabel.blackbox.output
+  scrape_interval = "15s"
+  forward_to   = [prometheus.remote_write.prometheus.receiver]
+}
+
+// Prometheus 需要 --web.remote-write-receiver（已在编排里开启）
+prometheus.remote_write "prometheus" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}

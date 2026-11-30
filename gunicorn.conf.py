@@ -41,6 +41,41 @@ def when_ready(server):
     from app.core.logging_config import bootstrap_logging
 
     bootstrap_logging()
+    _init_prometheus_multiproc_dir()
+
+
+def _init_prometheus_multiproc_dir():
+    """多 worker 下为 prometheus_client 准备聚合目录。
+
+    仅在设置了 ``PROMETHEUS_MULTIPROC_DIR`` 时动作（单 worker 默认不设，
+    因此对现状零影响）。prometheus_client 要求该目录**预先存在且可写**，
+    否则 worker 一 set() 就报错。
+
+    目录里每个 worker 会写一个以 pid 命名的文件；异常退出会留下「幽灵文件」，
+    由 ``worker_exit`` 钩子主动清理（见下），不要只依赖定期扫描。
+    """
+    import os
+
+    path = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    if not path:
+        return
+    os.makedirs(path, exist_ok=True)
+
+
+def worker_exit(server, worker):
+    """worker 进程退出时清掉自己的 prometheus 多进程指标文件。
+
+    多进程模式下 ``multiprocess_mode`` 的 Gauge 每个 worker 各写一份
+    ``gauge_<pid>_*.db``。worker 被杀（超时 / 部署替换）时来不及清理，
+    残留文件会让聚合值一直带上「死进程」的数字——``CandidateStuckProcessing``
+    这类绝对值告警就会长期卡在旧读数上。
+    """
+    try:
+        from prometheus_client.multiprocess import mark_process_dead
+
+        mark_process_dead(worker.pid)
+    except Exception:  # noqa: BLE001 - 清理失败不该拖住退出流程
+        pass
 
 
 def on_exit(server):

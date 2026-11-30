@@ -74,7 +74,12 @@ class MailBot:
         self.settings = settings
         self.rules = rules
         self.on_match = on_match
-        self._imap = ImapClient(settings.imap_host, settings.imap_port, ssl=settings.imap_ssl)
+        self._imap = ImapClient(
+            settings.imap_host,
+            settings.imap_port,
+            ssl=settings.imap_ssl,
+            timeout=settings.imap_timeout,
+        )
         # implicit_ssl 透传：QQ 走默认 587+STARTTLS；163 设 465+implicit 走 SMTP_SSL
         self._smtp = SmtpClient(settings.smtp_host, settings.smtp_port,
                                 starttls=settings.smtp_starttls,

@@ -1,0 +1,282 @@
+# 告警规则
+# 对应 docs/monitoring-alerting-healthcheck.md §5.2 / §12.3。
+#
+# 字段说明：
+#   name       规则组名称
+#   interval   规则评估周期
+#   rules      规则列表
+#     alert      告警名称
+#     expr       核心 PromQL
+#                  up            采集成功=1 / 失败=0
+#                  probe_success  黑盒探测成功=1 / 失败=0
+#     for        持续等待时间（满足条件多久才真正发告警）
+#     labels     给告警附加标签（severity 优先级 / team 归属团队）
+#     annotations 只读说明文本：summary 简短标题 / description 详情 /
+#                 runbook 故障处理手册链接
+#
+# ⚠️ 本文件必须能被标准 YAML 解析器读取——Prometheus 启动时会加载 rule_files，
+#    格式错误会导致规则整体加载失败（所有告警静默失效）。
+#    测试 tests/test_monitoring_fixes.py 会做解析校验，改动后请跑一遍。
+groups:
+  # ==================== 服务可用性 ====================
+  - name: simplejob-availability
+    interval: 30s
+    rules:
+      # 服务不可达
+      - alert: SimpleJobDown
+        expr: up{job="simplejob"} == 0
+        for: 1m
+        labels: { severity: p0, team: hr }
+        annotations:
+          summary: "SimpleJob 服务不可达"
+          description: "实例 {{ $labels.instance }} 已 1 分钟无指标"
+          runbook: "docs/runbook/simplejobdown.md"
+
+      # 就绪探针失败（外部视角，比 up 更早发现依赖问题）
+      - alert: SimpleJobReadyFailing
+        expr: probe_success{job="blackbox", module="http_2xx", instance=~".*readyz.*"} == 0
+        for: 2m
+        labels: { severity: p0 }
+        annotations:
+          summary: "就绪探针失败（依赖不可用或应用未就绪）"
+          description: "外部拨测 readyz 连续 2 分钟失败"
+          runbook: "docs/runbook/simplejobreadyfailing.md"
+
+      # ⭐ PostgreSQL 不可用
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels: { severity: p0 }
+        annotations:
+          summary: "PostgreSQL 不可用"
+          description: "pg_up == 0，实例 {{ $labels.instance }}"
+          runbook: "docs/runbook/postgresdown.md"
+
+      # ⭐ Redis 不可用
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels: { severity: p0 }
+        annotations:
+          summary: "Redis 不可用（登录/限流/巡检锁都会受影响）"
+          runbook: "docs/runbook/redisdown.md"
+
+      # ⭐ 5xx 比例
+      - alert: HighErrorRate5xx
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.01
+        for: 5m
+        labels: { severity: p0 }
+        annotations:
+          summary: "5xx 比例 > 1%，持续 5 分钟"
+          description: "当前值 {{ $value | humanizePercentage }}"
+          runbook: "docs/runbook/higherrorrate5xx.md"
+
+  # ==================== 性能与延迟 ====================
+  - name: simplejob-performance
+    interval: 30s
+    rules:
+      - alert: P95LatencyHigh
+        # ⚠️ 标签是 handler（路由模板，如 /candidate/{id}/resume）+ method，
+        #    不是 route —— instrumentator 不产生 route 标签。
+        #    按不存在的 route 分组会把所有接口合并成一条，告警失去定位能力。
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, handler, method)
+              (rate(http_request_duration_seconds_bucket[5m]))) > 2
+        for: 5m
+        labels: { severity: p1 }
+        annotations:
+          summary: "接口 {{ $labels.method }} {{ $labels.handler }} P95 > 2s"
+          description: "当前 P95 = {{ $value | humanizeDuration }}"
+          runbook: "docs/runbook/p95latencyhigh.md"
+
+      - alert: HighErrorRate4xx
+        # 4xx 突增通常是前端发布引入的路径错误 / 权限配置问题
+        expr: |
+          sum(rate(http_requests_total{status=~"4.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "4xx 比例 > 5%，持续 10 分钟"
+          description: "当前值 {{ $value | humanizePercentage }}"
+
+      # 慢查询/长事务：postgres_exporter 版本差异大，这里用连接数打满作为代理信号
+      - alert: PostgresConnSaturation
+        expr: |
+          sum(pg_stat_activity_count) / on() group_left()
+          sum(pg_settings_max_connections) > 0.8
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "PostgreSQL 连接数超过 80% 上限"
+
+  # ==================== 安全 ====================
+  - name: simplejob-security
+    interval: 30s
+    rules:
+      - alert: LoginBruteForce
+        expr: sum(increase(simplejob_login_failed_total[5m])) > 50
+        for: 0m                     # 次数型事件，无需再等
+        labels: { severity: p1 }
+        annotations:
+          summary: "5 分钟内登录失败 > 50 次，疑似撞库"
+          description: "可在 audit.log 按 login.failed 追查来源 IP"
+
+      - alert: ResumeDownloadAnomaly
+        expr: sum(increase(simplejob_resume_download_total{result!="ok"}[1h])) > 20
+        for: 15m
+        labels: { severity: p2 }
+        annotations:
+          summary: "简历下载被拒/缺失异常增多，可能有越权探测"
+
+      - alert: TokenRefreshFailureSpike
+        expr: sum(rate(simplejob_token_refresh_failed_total[5m])) > 5
+        for: 5m
+        labels: { severity: p1 }
+        annotations:
+          summary: "刷新令牌失败率升高（可能密钥变更导致全站掉登录）"
+
+  # ==================== 外部依赖 ====================
+  #
+  # ⚠️ service 标签约定（写规则前必读）：
+  #   调用点**显式**传 service=，不要依赖 URL 域名推导——
+  #   推导值如 paddleocr-aistudio-app / api-dingtalk，与规则里的语义名对不上。
+  #     paddleocr      -> utils/ocr_service.py
+  #     dingtalk       -> app/service/dingtalk_ser.py
+  #     dashscope      -> LLM 调用（app/agents/llms.py::ainvoke_llm）
+  - name: simplejob-external
+    interval: 60s
+    rules:
+      - alert: AiOcrFailureRate
+        expr: |
+          sum(rate(simplejob_external_request_total{service=~"dashscope|paddleocr", result="error"}[10m]))
+          / sum(rate(simplejob_external_request_total{service=~"dashscope|paddleocr"}[10m])) > 0.05
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "AI/OCR 外部服务失败率 > 5%"
+          description: "服务：{{ $labels.service }}"
+
+      - alert: DingTalkApiFailureRate
+        expr: |
+          sum(rate(simplejob_external_request_total{service=~"dingtalk", result="error"}[10m]))
+          / sum(rate(simplejob_external_request_total{service=~"dingtalk"}[10m])) > 0.05
+        for: 10m
+        labels: { severity: p2 }
+        annotations:
+          summary: "钉钉 API 失败率 > 5%"
+
+  # ==================== 后台任务与日志链路 ====================
+  - name: simplejob-background
+    interval: 60s
+    rules:
+      - alert: BgTaskNotRunning
+        expr: |
+          (time() - simplejob_bg_task_last_run_seconds)
+            > simplejob_bg_task_expected_interval_seconds * 3
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "后台任务 {{ $labels.job }} 超过 3 个周期没有成功执行"
+          runbook: "docs/runbook/bgtasknotrunning.md"
+
+      - alert: BgTaskFailing
+        # 「执行失败」= 重试耗尽；阈值 3 = 容忍 2 次执行失败
+        expr: simplejob_bg_task_consecutive_failures >= 3
+        for: 15m
+        labels: { severity: p1 }
+        annotations:
+          summary: "后台任务 {{ $labels.job }} 已连续 3 次执行失败（每次均已重试）"
+          runbook: "docs/runbook/bgtaskfailing.md"
+
+      - alert: LogListenerDead
+        expr: simplejob_log_listener_alive == 0
+        for: 2m
+        labels: { severity: p1 }
+        annotations:
+          summary: "日志监听进程已死，日志文件不再更新"
+          runbook: "docs/runbook/loglistenerdead.md"
+
+      - alert: LogQueueBacklog
+        expr: simplejob_log_queue_size > 10000
+        for: 5m
+        labels: { severity: p1 }
+        annotations:
+          summary: "日志队列积压 > 10000 条"
+
+  # ==================== 资源与证书 ====================
+  - name: simplejob-resources
+    interval: 60s
+    rules:
+      - alert: DiskUsageHigh
+        expr: |
+          (1 - node_filesystem_avail_bytes{mountpoint="/"}
+          / node_filesystem_size_bytes{mountpoint="/"}) > 0.85
+        for: 10m
+        labels: { severity: p2 }
+        annotations:
+          summary: "根分区使用率 > 85%"
+          runbook: "docs/runbook/diskusagehigh.md"
+
+      - alert: CertExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox"} - time()) / 86400 < 7
+        for: 1h
+        labels: { severity: p2 }
+        annotations:
+          summary: "HTTPS 证书 7 天内到期"
+
+      - alert: DebugModeInProduction
+        expr: simplejob_debug_mode_in_production == 1
+        for: 10m
+        labels: { severity: p1 }
+        annotations:
+          summary: "生产环境 DEBUG=True，后台巡检退化为 15 秒一轮"
+
+      - alert: CandidateStuckProcessing
+        # ⚠️ 「流程中间态」的准确集合：枚举里**没有**「处理中」这个值，
+        #    写了 status="处理中" 永远匹配不到任何序列。
+        #    会卡住流程的状态：待人工确认 / 面试时间协商中 / 处理异常。
+        expr: >-
+          sum(simplejob_candidate_status_count{
+            status=~"待人工确认|面试时间协商中|处理异常"
+          }) > 50
+        for: 30m
+        labels: { severity: p2 }
+        annotations:
+          summary: "处于流程中间态的候选人超过 50，可能有流程卡死"
+          description: "按状态拆分：{{ $labels.status }}"
+
+      - alert: WorkflowNodeFailures
+        expr: sum by (node) (increase(simplejob_workflow_node_fail_total[1h])) > 20
+        for: 15m
+        labels: { severity: p2 }
+        annotations:
+          summary: "工作流节点 {{ $labels.node }} 近 1 小时失败 > 20 次"
+          runbook: "docs/runbook/workflownodefailures.md"
+
+  # ==================== 合成监控与死开关（阶段五） ====================
+  - name: simplejob-synthetics
+    interval: 60s
+    rules:
+      - alert: SyntheticProbeFailing
+        expr: simplejob_synthetic_probe_success == 0
+        for: 5m
+        labels: { severity: p0 }
+        annotations:
+          summary: "外部合成探测失败：{{ $labels.check }}"
+          description: "从监控栈一侧访问 {{ $labels.check }} 连续 5 分钟不成功"
+          runbook: "docs/runbook/syntheticprobefailing.md"
+
+      # 死开关：循环每 300s 刷新一次时间戳；停更 10 分钟说明「监控自己挂了」
+      # （此时 SyntheticProbeFailing 也不会有数据，所以必须靠这条）
+      - alert: MonitoringItselfDown
+        expr: (time() - simplejob_synthetic_last_run_unixtime) > 600
+        for: 10m
+        labels: { severity: p0 }
+        annotations:
+          summary: "合成监控已停止上报超过 10 分钟——告警链路本身可能不可用"
+          description: "最后上报时间距今 {{ $value | humanizeDuration }}"
+          runbook: "docs/runbook/monitoringitselfdown.md"
